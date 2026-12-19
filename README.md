@@ -32,8 +32,8 @@
 | **GPU / Metal 渲染** | ✅ 双路线可用 | `gpu/hackios`（原生 Metal → IR3 → PM4，80–90 FPS 基线，120Hz 持续优化中）与 `gpu/m2vk`（Metal → Vulkan → Turnip） |
 | **Wi-Fi（2.4GHz & 5GHz）** | ✅ 正常 | 2.4GHz 与 **5GHz** 均已正常工作（原生扫描、关联、DHCP、DNS 与 HTTPS 访问） |
 | **USB 与数据持久化** | ✅ 正常 | APFS 系统卷/数据卷持久化挂载、USB 设备识别与 AFC 文件传输 |
-| **Apple ID / iCloud** | ✅ 正常 | 支持原生设置登录 iCloud、非 ADP iCloud 同步及独立 APNs 推送（落盘后脱离虚拟机独立运行） |
-| **App Store** | ✅ 基础可用 / 🚧 FairPlay 研究 | 账号登录与目录浏览正常；FairPlay 页面解密补丁与凭据导入链路已在实验分支验证，未并入默认配置 |
+| **Apple ID / iCloud** | ✅ 正常 | 支持原生设置登录 iCloud、非 ADP iCloud 同步及独立 APNs 推送；已补齐 `AAUIFollowUpExtension` `-7034` 与 `mobile` 目录权限修复（见 [2026-12-19 进度归档](docs/fairplay/PROGRESS-2026-12-19.md)） |
+| **App Store** | ✅ 基础可用 / ✅ 离线解密已验证 | 账号登录、目录浏览及 `x86_64` Mac 免 Recovery 方案获取 FairPlay 凭据已完成，纯 `arm64` 设备端 `nabu_fpdec` 离线解密重签已实测（见 [2026-12-19 进度归档](docs/fairplay/PROGRESS-2026-12-19.md)） |
 | **常用应用** | ✅ 正常 | Safari 网页浏览、B 站首页与全屏视频播放正常 |
 | **120Hz 稳帧与低延迟** | 🚧 进行中 | 轻载可达 120 FPS，重载帧率与触控到显示延迟仍在持续优化 |
 | **2FA 受信任设备验证码** | 🚧 进行中 | 已支持收到登录授权弹窗，`akd` 客户端 hook 已就绪，6 位验证码生成算法适配中 |

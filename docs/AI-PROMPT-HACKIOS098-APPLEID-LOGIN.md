@@ -119,6 +119,8 @@
 - **根因**：`accountsd` 发起的 `AALoginDelegatesRequest`（`/setup/iosbuddy/loginDelegates`）未被对齐，仍发 87B iPad 头且缺设备 ID / `X-Apple-I-MD-LU`；Apple 返回 HTTP 200 但 body 仅 ~350B 错误体。
 - **修复动作**：
   - 确保 `libnabu.prefrui.dylib` **按进程名分文件写日志**（如 `Preferences` 写 `/private/var/tmp/pref_rui.log`，其它进程写 `/private/var/tmp/prefrui_<proc>.log`），避免多进程交叉写乱。
+  - 确保 `/private/var/nabu_auth` 与 `/private/var/nabu_auth/keep` 目录权限为 **`0755`**，避免 `mobile`（uid 501）进程（`akd`/`accountsd`/`Preferences`/`AAUIFollowUpExtension`）无法加载注入 dylib。
+  - 若 `AAUIFollowUpExtension` 报 **`Missing raw password, bailing!`（`-7034`）**：在 `prefrui` 中 hook `-[AKAppleIDAuthenticationContextManager shouldContinueWithAuthenticationResults:error:forContextID:completion:]`，在 `!err && !ok` 时放行（验收 `CTXMGR_COMP ok=1`）。
   - 将 `/private/var/tmp/libnabu.prefrui.dylib` 追加到 `kern.exec_inject` 的 **`accountsd`** 与 **`appleaccountd`** 行，并 `killall -9 accountsd appleaccountd`。
   - *附注（家人共享 / 屏幕使用时间 401）*：若后续观察到 `familycircled` 或 `ScreenTimeAgent` 报 `com.apple.appleaccount` 401，同样是因为未注入 `libnabu.prefrui.dylib`，补入注入表并重启对应进程即可。
 - **验收信号**：
