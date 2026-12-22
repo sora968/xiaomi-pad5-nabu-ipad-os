@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/build-hakios-metal.yml'
+      - 'experiments/hakios/**'
 
 permissions:
   contents: read
