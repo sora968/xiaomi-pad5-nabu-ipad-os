@@ -23,7 +23,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Clang 18, LLD 18, Meson, Ninja, Bison, Flex, and ldid deps
+      - name: Install Clang 18, LLD 18, Bison, Flex, and ldid deps
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
@@ -53,6 +53,43 @@ jobs:
           test -d "$SDK/usr/include/c++/v1"
           echo "IOS_SDK=$SDK" >> "$GITHUB_ENV"
 
+      - name: Create arm64-apple-ios16.5 toolchain wrappers and smoke-test linker
+        run: |
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/ios-bin"
+          mkdir -p "$BIN"
+          LLD_TARGET=$(command -v ld64.lld-18 || command -v lld-18)
+          ln -sf "$LLD_TARGET" "$BIN/ld64.lld"
+
+          cat > "$BIN/darwin-ar" <<'EOF'
+          #!/bin/sh
+          exec llvm-ar-18 --format=darwin "$@"
+          EOF
+          cat > "$BIN/ios-clang" <<EOF
+          #!/bin/sh
+          exec clang-18 -target arm64-apple-ios16.5 -isysroot "$IOS_SDK" --ld-path="$BIN/ld64.lld" "\$@"
+          EOF
+          cat > "$BIN/ios-clang++" <<EOF
+          #!/bin/sh
+          exec clang++-18 -target arm64-apple-ios16.5 -isysroot "$IOS_SDK" -stdlib=libc++ --ld-path="$BIN/ld64.lld" "\$@"
+          EOF
+          chmod +x "$BIN/darwin-ar" "$BIN/ios-clang" "$BIN/ios-clang++"
+          echo "IOS_BIN=$BIN" >> "$GITHUB_ENV"
+
+          # Smoke-test C and C++ compile + ld64.lld link against iPhoneOS16.5.sdk
+          printf 'int main(void){return 0;}\n' > "$RUNNER_TEMP/smoke.c"
+          if ! "$BIN/ios-clang" "$RUNNER_TEMP/smoke.c" -o "$RUNNER_TEMP/smoke_c" 2>"$RUNNER_TEMP/smoke.err"; then
+            echo "::error::ios-clang smoke failed: $(tr '\n' ' ' < "$RUNNER_TEMP/smoke.err" | cut -c1-1200)"
+            cat "$RUNNER_TEMP/smoke.err"
+            exit 1
+          fi
+          printf '#include <vector>\nint main(){std::vector<int> v{1};return (int)v.size()-1;}\n' > "$RUNNER_TEMP/smoke.cpp"
+          if ! "$BIN/ios-clang++" -std=c++17 "$RUNNER_TEMP/smoke.cpp" -o "$RUNNER_TEMP/smoke_cpp" 2>"$RUNNER_TEMP/smoke_cpp.err"; then
+            echo "::error::ios-clang++ smoke failed: $(tr '\n' ' ' < "$RUNNER_TEMP/smoke_cpp.err" | cut -c1-1200)"
+            cat "$RUNNER_TEMP/smoke_cpp.err"
+            exit 1
+          fi
+
       - name: Compute Mesa compiler cache key
         id: mesa-key
         run: |
@@ -76,7 +113,7 @@ jobs:
           path: |
             ${{ runner.temp }}/mesa-ios/mesa-25.0.7
             ${{ runner.temp }}/mesa-ios/build-arm64
-          key: mesa-25.0.7-ubuntu-ios165-arm64-${{ steps.mesa-key.outputs.stamp }}
+          key: mesa-25.0.7-ubuntu-ios165-arm64-v2-${{ steps.mesa-key.outputs.stamp }}
 
       - name: Build Mesa 25.0.7 AIR/IR3 compiler archives for arm64 iOS 16.5
         if: steps.mesa-cache.outputs.cache-hit != 'true'
@@ -84,14 +121,19 @@ jobs:
           set -euo pipefail
           HERE="$PWD/experiments/hakios/tools"
           B="$RUNNER_TEMP/mesa-ios"
-          mkdir -p "$B/bin"
+          mkdir -p "$B"
           cd "$B"
 
-          cat > "$B/bin/darwin-ar" <<'EOF'
-          #!/bin/sh
-          exec llvm-ar-18 --format=darwin "$@"
-          EOF
-          chmod +x "$B/bin/darwin-ar"
+          report_err() {
+            local msg=""
+            if [ -f "$B/build-arm64/meson-logs/meson-log.txt" ]; then
+              msg=$(tail -n 35 "$B/build-arm64/meson-logs/meson-log.txt" | tr '\n' ' ' | cut -c1-1500)
+            elif [ -f "$B/step8.log" ]; then
+              msg=$(tail -n 35 "$B/step8.log" | tr '\n' ' ' | cut -c1-1500)
+            fi
+            echo "::error::Mesa build failed: $msg"
+          }
+          trap report_err ERR
 
           VERSION=25.0.7
           SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
@@ -119,17 +161,22 @@ jobs:
 
           python3 -m venv "$B/venv"
           "$B/venv/bin/pip" -q install meson ninja mako pyyaml packaging
-          export PATH="$B/venv/bin:$B/bin:$PATH"
+          export PATH="$B/venv/bin:$IOS_BIN:$PATH"
 
           cat > "$B/cross-arm64.ini" <<INI
           [binaries]
-          c = ['clang-18', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-D_DARWIN_C_SOURCE', '--ld-path=/usr/bin/ld64.lld-18']
-          cpp = ['clang++-18', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-stdlib=libc++', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit', '--ld-path=/usr/bin/ld64.lld-18']
-          objc = ['clang-18', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-D_DARWIN_C_SOURCE', '--ld-path=/usr/bin/ld64.lld-18']
-          ar = '$B/bin/darwin-ar'
+          c = '$IOS_BIN/ios-clang'
+          cpp = '$IOS_BIN/ios-clang++'
+          objc = '$IOS_BIN/ios-clang'
+          ar = '$IOS_BIN/darwin-ar'
           ranlib = 'llvm-ranlib-18'
           strip = 'llvm-strip-18'
           pkg-config = 'false'
+
+          [built-in options]
+          c_args = ['-D_DARWIN_C_SOURCE']
+          cpp_args = ['-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit']
+          objc_args = ['-D_DARWIN_C_SOURCE']
 
           [host_machine]
           system = 'darwin'
@@ -150,12 +197,12 @@ jobs:
             -Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled \
             -Dgles2=enabled -Dopengl=true -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
             -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled \
-            -Dgallium-va=disabled -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false
+            -Dgallium-va=disabled -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false 2>&1 | tee "$B/step8.log"
 
           ARCHIVES="src/compiler/air/libair.a $(awk '/^MESA_ARCHIVE_PATHS *=/ { on = 1; next }
             on { line = $0; more = line ~ /\\[ \t]*$/; sub(/\\[ \t]*$/, "", line); print line; if (!more) exit }' \
             "$HERE/kernels.mk" | tr -s ' \t\n' ' ')"
-          ninja -C build-arm64 $ARCHIVES
+          ninja -C build-arm64 $ARCHIVES 2>&1 | tee "$B/step8.log"
           for a in $ARCHIVES; do
             test -s "build-arm64/$a"
           done
@@ -163,16 +210,28 @@ jobs:
       - name: Build, sign, and verify libhackios001-metal.dylib (19 objects + Mesa AIR/IR3)
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, shlex, struct, subprocess
+          import hashlib, json, os, pathlib, shlex, struct, subprocess, sys
 
           hak = pathlib.Path(os.getcwd()) / "experiments/hakios"
           mesa_src = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mesa-ios/mesa-25.0.7"
           mesa_build = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mesa-ios/build-arm64"
           ldid_bin = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ldid/ldid"
+          ios_bin = pathlib.Path(os.environ["IOS_BIN"])
           ios_sdk = os.environ["IOS_SDK"]
           out = pathlib.Path(os.getcwd()) / "out/hakios-metal-ios"
           obj = out / "obj"
           obj.mkdir(parents=True, exist_ok=True)
+
+          def run_checked(cmd, label):
+              p = subprocess.run(cmd, capture_output=True, text=True)
+              if p.stdout:
+                  print(p.stdout, end="", flush=True)
+              if p.stderr:
+                  print(p.stderr, end="", file=sys.stderr, flush=True)
+              if p.returncode != 0:
+                  tail = (p.stderr or p.stdout or "")[-1400:].replace("\n", " ")
+                  print(f"::error::{label} failed (rc={p.returncode}): {tail}", flush=True)
+                  raise SystemExit(p.returncode)
 
           ninja_lines = (mesa_build / "build.ninja").read_text(encoding="utf-8", errors="ignore").splitlines()
           mesa_defs = []
@@ -185,7 +244,8 @@ jobs:
                           break
                   break
           if not mesa_defs:
-              raise SystemExit("Failed to extract IOS_MESA_DEFS from build.ninja")
+              print("::error::Failed to extract IOS_MESA_DEFS from build.ninja", flush=True)
+              raise SystemExit(1)
           print("Extracted", len(mesa_defs), "Mesa -D flags", flush=True)
 
           mesa_inc = []
@@ -225,7 +285,7 @@ jobs:
 
           common_inc = ["-I" + str(hak / "include"), "-I" + str(hak / "src"), "-I" + str(hak / "plugin")]
           cxx_flags = [
-              "clang++-18", "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk, "-stdlib=libc++",
+              str(ios_bin / "ios-clang++"),
               "-std=c++17", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
               "-DHAKIOS_METAL_MESA", f'-DHAKIOS_METAL_CACHE_BUILD="{cache_build}"',
               *common_inc, *mesa_defs, *mesa_inc,
@@ -240,34 +300,33 @@ jobs:
           for u in cpp_units:
               o = obj / f"{u}.o"
               print(f"Compiling src/{u}.cpp...", flush=True)
-              subprocess.run([*cxx_flags, "-c", str(hak / "src" / f"{u}.cpp"), "-o", str(o)], check=True)
+              run_checked([*cxx_flags, "-c", str(hak / "src" / f"{u}.cpp"), "-o", str(o)], f"compile {u}.cpp")
               objs.append(str(o))
 
           ca_obj = obj / "ca_paths.o"
           print("Compiling plugin/ca_paths.c...", flush=True)
-          subprocess.run([
-              "clang-18", "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
+          run_checked([
+              str(ios_bin / "ios-clang"),
               "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
               *common_inc, "-c", str(hak / "plugin/ca_paths.c"), "-o", str(ca_obj),
-          ], check=True)
+          ], "compile ca_paths.c")
           objs.append(str(ca_obj))
 
           plug_obj = obj / "plugin.o"
           print("Compiling plugin/HakiosMetalCA.m...", flush=True)
-          subprocess.run([
-              "clang-18", "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
+          run_checked([
+              str(ios_bin / "ios-clang"),
               "-x", "objective-c", "-fobjc-runtime=ios-16.5.0", "-fno-objc-arc",
               "-O2", "-Wall", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
               "-DHAKIOS_METAL_GPU", '-DHM_IMAGE_ROOT="/redwood"',
               *common_inc, "-c", str(hak / "plugin/HakiosMetalCA.m"), "-o", str(plug_obj),
-          ], check=True)
+          ], "compile HakiosMetalCA.m")
           objs.append(str(plug_obj))
 
           dylib = out / "libhackios001-metal.dylib"
-          print(f"Linking {dylib} with ld64.lld-18...", flush=True)
-          subprocess.run([
-              "clang++-18", "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk, "-stdlib=libc++",
-              "--ld-path=/usr/bin/ld64.lld-18",
+          print(f"Linking {dylib} with ld64.lld...", flush=True)
+          run_checked([
+              str(ios_bin / "ios-clang++"),
               "-dynamiclib", "-install_name", "/redwood/sbin/libhackios001-metal.dylib",
               "-Wl,-dead_strip", "-Wl,-no_adhoc_codesign",
               "-Wl,-platform_version,ios,16.5.0,16.5.0",
@@ -277,7 +336,7 @@ jobs:
               "-framework", "Foundation", "-framework", "CoreFoundation",
               "-framework", "Metal", "-framework", "IOKit", "-framework", "IOSurface",
               "-o", str(dylib),
-          ], check=True)
+          ], "link libhackios001-metal.dylib")
 
           entitlements = out / "entitlements.plist"
           entitlements.write_text(
@@ -297,11 +356,10 @@ jobs:
               '</plist>\n',
               encoding="utf-8",
           )
-          subprocess.run([
+          run_checked([
               str(ldid_bin), f"-S{entitlements}", "-Iorg.nabu.hackios054.global", "-Hsha256", str(dylib),
-          ], check=True)
+          ], "ldid codesign")
 
-          # Verify Mach-O structure, LC_BUILD_VERSION, exported symbols, and 4KB CodeDirectory
           raw = dylib.read_bytes()
           magic, cpu, sub, ft, ncmds, sizeofcmds, flags, _ = struct.unpack_from("<8I", raw, 0)
           assert magic == 0xfeedfacf and cpu == 0x0100000c and ft == 6, f"Bad Mach-O header: {hex(magic)} {hex(cpu)} {ft}"
