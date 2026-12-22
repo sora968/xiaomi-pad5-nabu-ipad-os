@@ -1,0 +1,300 @@
+name: Build HakiOS Metal Driver (arm64 iOS 16.5)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-hakios-metal.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-metal-driver:
+    name: Build libhackios001-metal.dylib (arm64 iOS 16.5)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Bison and Flex
+        run: |
+          brew install bison flex
+          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Theos iPhoneOS16.5.sdk
+        run: |
+          mkdir -p "$RUNNER_TEMP/theos-sdks"
+          git -C "$RUNNER_TEMP/theos-sdks" init -q
+          git -C "$RUNNER_TEMP/theos-sdks" remote add origin https://github.com/theos/sdks.git
+          git -C "$RUNNER_TEMP/theos-sdks" sparse-checkout init --cone
+          git -C "$RUNNER_TEMP/theos-sdks" sparse-checkout set iPhoneOS16.5.sdk
+          git -C "$RUNNER_TEMP/theos-sdks" fetch -q --depth 1 --filter=blob:none origin master
+          git -C "$RUNNER_TEMP/theos-sdks" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+          SDK="$RUNNER_TEMP/theos-sdks/iPhoneOS16.5.sdk"
+          test -d "$SDK/System/Library/Frameworks/IOKit.framework"
+          test -d "$SDK/System/Library/Frameworks/Metal.framework"
+          test -d "$SDK/System/Library/Frameworks/IOSurface.framework"
+          echo "IOS_SDK=$SDK" >> "$GITHUB_ENV"
+
+      - name: Compute Mesa compiler cache key
+        id: mesa-key
+        run: |
+          STAMP=$(cat \
+            experiments/hakios/tools/mesa/air-frontend.patch \
+            experiments/hakios/tools/mesa/air-ir3.patch \
+            experiments/hakios/tools/mesa/freedreno-darwin.patch \
+            experiments/hakios/tools/mesa/darwin-sdk.patch \
+            experiments/hakios/tools/mesa/ir3-round-default.patch \
+            experiments/hakios/tools/mesa/ir3-shift-split.patch \
+            experiments/hakios/tools/mesa/ir3-ssbo-subdword.patch \
+            experiments/hakios/tools/mesa/air/* \
+            experiments/hakios/tools/mesa/hakios-drm/* \
+            | shasum -a 256 | awk '{print $1}')
+          echo "stamp=$STAMP" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Mesa 25.0.7 arm64 iOS archives
+        id: mesa-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/mesa-ios/mesa-25.0.7
+            ${{ runner.temp }}/mesa-ios/build-arm64
+          key: mesa-25.0.7-ios165-arm64-${{ steps.mesa-key.outputs.stamp }}
+
+      - name: Build Mesa 25.0.7 AIR/IR3 compiler archives for arm64 iOS 16.5
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          HERE="$PWD/experiments/hakios/tools"
+          B="$RUNNER_TEMP/mesa-ios"
+          mkdir -p "$B"
+          cd "$B"
+
+          VERSION=25.0.7
+          SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
+          curl -sL --fail --retry 3 -o "mesa-$VERSION.tar.xz" "https://archive.mesa3d.org/mesa-$VERSION.tar.xz"
+          echo "$SHA256  mesa-$VERSION.tar.xz" | shasum -a 256 -c -s
+          rm -rf "mesa-$VERSION" build-arm64
+          tar xJf "mesa-$VERSION.tar.xz"
+
+          PATCHES=(
+            air-frontend.patch
+            air-ir3.patch
+            freedreno-darwin.patch
+            darwin-sdk.patch
+            ir3-round-default.patch
+            ir3-shift-split.patch
+            ir3-ssbo-subdword.patch
+          )
+          for p in "${PATCHES[@]}"; do
+            patch -s --no-backup-if-mismatch -d "mesa-$VERSION" -p1 < "$HERE/mesa/$p"
+          done
+
+          rm -rf "mesa-$VERSION/src/compiler/air" "mesa-$VERSION/src/hakios-drm"
+          cp -r "$HERE/mesa/air" "mesa-$VERSION/src/compiler/air"
+          cp -r "$HERE/mesa/hakios-drm" "mesa-$VERSION/src/hakios-drm"
+
+          python3 -m venv "$B/venv"
+          "$B/venv/bin/pip" -q install meson ninja mako pyyaml packaging
+          export PATH="$B/venv/bin:$PATH"
+
+          CC_BIN=$(xcrun --find clang)
+          CXX_BIN=$(xcrun --find clang++)
+          AR_BIN=$(xcrun --find ar)
+          RANLIB_BIN=$(xcrun --find ranlib)
+          STRIP_BIN=$(xcrun --find strip)
+
+          cat > "$B/cross-arm64.ini" <<INI
+          [binaries]
+          c = ['$CC_BIN', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-D_DARWIN_C_SOURCE']
+          cpp = ['$CXX_BIN', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit']
+          objc = ['$CC_BIN', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-D_DARWIN_C_SOURCE']
+          ar = '$AR_BIN'
+          ranlib = '$RANLIB_BIN'
+          strip = '$STRIP_BIN'
+          pkg-config = 'false'
+
+          [host_machine]
+          system = 'darwin'
+          subsystem = 'ios'
+          cpu_family = 'aarch64'
+          cpu = 'arm64'
+          endian = 'little'
+
+          [properties]
+          needs_exe_wrapper = true
+          INI
+
+          meson setup build-arm64 "mesa-$VERSION" \
+            --cross-file "$B/cross-arm64.ini" \
+            --wrap-mode=nofallback \
+            --prefix=/hakios --libdir=lib --buildtype=release -Db_ndebug=true \
+            -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm -Dvulkan-drivers= -Dglx=disabled \
+            -Degl=disabled -Dgbm=disabled -Dosmesa=true -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled \
+            -Dgles2=enabled -Dopengl=true -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= -Dgallium-vdpau=disabled \
+            -Dgallium-va=disabled -Dgallium-xa=disabled -Dlmsensors=disabled -Dbuild-tests=false
+
+          ARCHIVES="src/compiler/air/libair.a $(awk '/^MESA_ARCHIVE_PATHS *=/ { on = 1; next }
+            on { line = $0; more = line ~ /\\[ \t]*$/; sub(/\\[ \t]*$/, "", line); print line; if (!more) exit }' \
+            "$HERE/kernels.mk" | tr -s ' \t\n' ' ')"
+          ninja -C build-arm64 $ARCHIVES
+          for a in $ARCHIVES; do
+            test -s "build-arm64/$a"
+          done
+
+      - name: Build and sign libhackios001-metal.dylib (19 objects + Mesa AIR/IR3)
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, shlex, subprocess, sys
+
+          hak = pathlib.Path(os.getcwd()) / "experiments/hakios"
+          mesa_src = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mesa-ios/mesa-25.0.7"
+          mesa_build = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mesa-ios/build-arm64"
+          ios_sdk = os.environ["IOS_SDK"]
+          out = pathlib.Path(os.getcwd()) / "out/hakios-metal-ios"
+          obj = out / "obj"
+          obj.mkdir(parents=True, exist_ok=True)
+
+          cc = subprocess.check_output(["xcrun", "--find", "clang"], text=True).strip()
+          cxx = subprocess.check_output(["xcrun", "--find", "clang++"], text=True).strip()
+
+          ninja_lines = (mesa_build / "build.ninja").read_text(encoding="utf-8", errors="ignore").splitlines()
+          mesa_defs = []
+          for idx, line in enumerate(ninja_lines):
+              if line.startswith("build src/freedreno/ir3/libfreedreno_ir3.a.p/ir3.c.o:"):
+                  for sub in ninja_lines[idx + 1 : idx + 8]:
+                      if " ARGS = " in sub:
+                          args_str = sub.split(" ARGS = ", 1)[1]
+                          mesa_defs = [tok for tok in shlex.split(args_str) if tok.startswith("-D")]
+                          break
+                  break
+          if not mesa_defs:
+              raise SystemExit("Failed to extract IOS_MESA_DEFS from build.ninja")
+          print("Extracted", len(mesa_defs), "Mesa -D flags", flush=True)
+
+          mesa_inc = []
+          for p in [
+              mesa_src / "src", mesa_src / "include",
+              mesa_src / "src/freedreno", mesa_src / "src/freedreno/common",
+              mesa_src / "src/compiler", mesa_src / "src/compiler/nir",
+              mesa_src / "src/compiler/air", mesa_src / "src/gallium/include",
+              mesa_build / "src", mesa_build / "src/compiler", mesa_build / "src/compiler/nir",
+              mesa_build / "src/freedreno", mesa_build / "src/freedreno/common",
+              mesa_build / "src/freedreno/isa",
+          ]:
+              mesa_inc.extend(["-isystem", str(p)])
+
+          archives = [
+              mesa_build / "src/compiler/air/libair.a",
+              mesa_build / "src/freedreno/ir3/libfreedreno_ir3.a",
+              mesa_build / "src/freedreno/isa/libir3encode.a",
+              mesa_build / "src/freedreno/isa/libir3decode.a",
+              mesa_build / "src/compiler/isaspec/libisaspec.a",
+              mesa_build / "src/compiler/nir/libnir.a",
+              mesa_build / "src/compiler/libcompiler.a",
+              mesa_build / "src/freedreno/fdl/libfreedreno_layout.a",
+              mesa_build / "src/freedreno/common/libfreedreno_common.a",
+              mesa_build / "src/util/libmesa_util.a",
+              mesa_build / "src/util/libmesa_util_sse41.a",
+              mesa_build / "src/util/blake3/libblake3.a",
+              mesa_build / "src/c11/impl/libmesa_util_c11.a",
+          ]
+
+          h = hashlib.sha256()
+          for p in [hak / "src/compiler.cpp", *sorted((hak / "include/hakios-metal").glob("*.hpp")), *archives]:
+              h.update(p.read_bytes())
+          cache_build = h.hexdigest()[:24]
+
+          common_inc = ["-I" + str(hak / "include"), "-I" + str(hak / "src"), "-I" + str(hak / "plugin")]
+          cxx_flags = [
+              cxx, "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
+              "-std=c++17", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
+              "-DHAKIOS_METAL_MESA", f'-DHAKIOS_METAL_CACHE_BUILD="{cache_build}"',
+              *common_inc, *mesa_defs, *mesa_inc,
+          ]
+
+          cpp_units = [
+              "pm4", "gpu", "command", "compute", "texture", "render", "link", "compiler", "metallib",
+              "c_api", "fake_gpu", "adaptive024", "detail_profile", "daily_tracker",
+              "nabu_transport", "nabu_iokit", "life",
+          ]
+          objs = []
+          for u in cpp_units:
+              o = obj / f"{u}.o"
+              print(f"Compiling src/{u}.cpp...", flush=True)
+              subprocess.run([*cxx_flags, "-c", str(hak / "src" / f"{u}.cpp"), "-o", str(o)], check=True)
+              objs.append(str(o))
+
+          ca_obj = obj / "ca_paths.o"
+          print("Compiling plugin/ca_paths.c...", flush=True)
+          subprocess.run([
+              cc, "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
+              "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
+              *common_inc, "-c", str(hak / "plugin/ca_paths.c"), "-o", str(ca_obj),
+          ], check=True)
+          objs.append(str(ca_obj))
+
+          plug_obj = obj / "plugin.o"
+          print("Compiling plugin/HakiosMetalCA.m...", flush=True)
+          subprocess.run([
+              cc, "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
+              "-O2", "-fno-objc-arc", "-Wall", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
+              "-DHAKIOS_METAL_GPU", '-DHM_IMAGE_ROOT="/redwood"',
+              *common_inc, "-c", str(hak / "plugin/HakiosMetalCA.m"), "-o", str(plug_obj),
+          ], check=True)
+          objs.append(str(plug_obj))
+
+          dylib = out / "libhackios001-metal.dylib"
+          print(f"Linking {dylib}...", flush=True)
+          subprocess.run([
+              cxx, "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
+              "-dynamiclib", "-install_name", "/redwood/sbin/libhackios001-metal.dylib",
+              "-Wl,-dead_strip",
+              *objs, *[str(a) for a in archives],
+              "-lz", "-lm", "-lc++", "-lobjc",
+              "-framework", "Foundation", "-framework", "CoreFoundation",
+              "-framework", "Metal", "-framework", "IOKit", "-framework", "IOSurface",
+              "-o", str(dylib),
+          ], check=True)
+
+          subprocess.run([
+              "codesign", "--force", "--sign", "-", "--timestamp=none", "--pagesize", "4096",
+              "--identifier", "org.nabu.hackios054.global", str(dylib),
+          ], check=True)
+          subprocess.run(["codesign", "--verify", "--strict", str(dylib)], check=True)
+
+          otool_l = subprocess.check_output(["otool", "-L", str(dylib)], text=True)
+          nm_out = subprocess.check_output(["nm", "-gU", str(dylib)], text=True)
+          assert " _hackios001_create_device\n" in nm_out, "Missing _hackios001_create_device"
+          assert " _hackios012_all_native\n" in nm_out, "Missing _hackios012_all_native"
+          sha = hashlib.sha256(dylib.read_bytes()).hexdigest()
+          (out / "SHA256SUMS.txt").write_text(f"{sha}  {dylib.name}\n")
+          manifest = {
+              "file": dylib.name,
+              "install_path": "/redwood/sbin/libhackios001-metal.dylib",
+              "identifier": "org.nabu.hackios054.global",
+              "bytes": dylib.stat().st_size,
+              "sha256": sha,
+              "cache_build": cache_build,
+              "commit": os.environ.get("GITHUB_SHA", ""),
+              "run_id": os.environ.get("GITHUB_RUN_ID", ""),
+              "otool_L": otool_l.splitlines(),
+          }
+          (out / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2), flush=True)
+          PY
+
+      - name: Upload built driver artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libhackios001-metal-arm64-ios165
+          path: |
+            out/hakios-metal-ios/libhackios001-metal.dylib
+            out/hakios-metal-ios/SHA256SUMS.txt
+            out/hakios-metal-ios/build-manifest.json
+          retention-days: 30
