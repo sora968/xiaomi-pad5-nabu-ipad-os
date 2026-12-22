@@ -565,7 +565,7 @@ public:
     // The dearer mode is tried again every kLikeRetry-th time, what a pass costs drifting.
     int likeVerdict(uint64_t key);
     static constexpr double kHeavySysmemUs = 2000;
-    static constexpr uint32_t kLikeRetry = 128;
+    static constexpr uint32_t kLikeRetry = 512;
     // What tells passes into one kind of target apart: the draws the pass at that place in a command buffer (the Nth into
     // this kind of target) had the last time, which preferGmem's key takes in as a class (a frame of CoreAnimation is
     // the same passes in the same order as the one before it, light or heavy). 0 when not seen yet.
@@ -617,6 +617,9 @@ private:
     std::unordered_map<uint64_t, Touched> touched_;
     std::condition_variable changed_;
     std::deque<std::shared_ptr<CommandBuffer>> inFlight_;
+    std::atomic<uint32_t> inFlightCount_{0};
+    uint64_t observedFaults_ = 0;
+    bool observedFaultsValid_ = false;
     // (under lock_) command buffers whose wait timed out with the GPU neither finishing nor reset: it may still be
     // reading their memory, so they are held here for the queue's life -- never freed, never returned to a pool
     std::vector<std::shared_ptr<CommandBuffer>> quarantined_;

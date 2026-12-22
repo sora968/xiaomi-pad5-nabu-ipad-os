@@ -17,7 +17,7 @@ namespace hakios::metal {
 
 namespace {
 constexpr size_t kCommandBo = 64 * 1024;           // one command buffer's packets, at most (grown when needed)
-constexpr size_t kSpareStreams = 4;                 // command buffers' stream memory a queue keeps for the next ones
+constexpr size_t kSpareStreams = 8;                 // command buffers' stream memory a queue keeps for the next ones
 constexpr int64_t kPatienceNs = 5000000000;        // a fence not passed in 5 s: the GPU is hung, the buffer is an error
 constexpr uint32_t kFillHead = 64;                 // words written by CP_MEM_WRITE before the copies double them
 // The most one CP_MEMCPY moves. On the phone (27 October) 125 000 words in one packet took 4.2 ms, and 4 Mi words (16 MB)
@@ -284,7 +284,7 @@ struct SurfaceEntry {
     SurfaceInfo info;
 };
 std::map<std::pair<const Gpu*, uint32_t>, SurfaceEntry> gSurfaceIds;
-constexpr size_t kRecentSurfaces = 4;
+constexpr size_t kRecentSurfaces = 16;
 std::vector<std::pair<const Gpu*, std::shared_ptr<Buffer>>> gRecentSurfaces;   // (the last one wrapped at the back)
 
 // with the lock held: B wrapped just now; what falls out of the recent ones goes to *DROPPED, let go by the caller after
@@ -434,10 +434,17 @@ bool CommandQueue::preferGmem(uint64_t key) {
     if (t.runs[0] == 0) return false;
     if (t.runs[1] == 0) return true;
     const bool better = t.us[1] < t.us[0];
-    // (the other mode again now and then, what a pass costs drifting: every 16th pass, or every 64th when the one is
-    // dearer by half -- a light pass of CoreAnimation took 5 ms in GMEM against 0.13 in sysmem)
-    const double ratio = better ? t.us[0] / t.us[1] : t.us[1] / t.us[0];
-    return t.passes % (ratio > 1.5 ? 64 : 16) == 0 ? !better : better;
+    // Re-probe the slower mode rarely when the cost gap would blow a 120 Hz
+    // frame budget (e.g. a 5 ms GMEM pass vs 0.13 ms sysmem), preventing
+    // periodic 1% low-frame spikes while still tracking drift on close passes.
+    const double faster = better ? t.us[1] : t.us[0];
+    const double slower = better ? t.us[0] : t.us[1];
+    const double ratio = faster > 0.0 ? slower / faster : 1.0;
+    uint32_t period = ratio > 1.5 ? 64u : 16u;
+    if (t.runs[0] >= 4 && t.runs[1] >= 4 && ratio > 2.5 && (slower - faster) >= 1500.0) {
+        period = 512u;
+    }
+    return t.passes % period == 0 ? !better : better;
 }
 
 int CommandQueue::likeVerdict(uint64_t key) {
@@ -892,11 +899,24 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     // the stream is written in order, as write-combined memory wants it, and read back by nobody
     memcpy(cb->commands_->cpu(), w.data(), 4 * w.size());
+    // Refresh fault counter outside queue lock_ only when idle (avoiding an extra
+    // kernel IOKit round-trip and NabuTransport mutex convoy during active frames).
+    uint64_t sampledFaults = 0;
+    const bool needFaultSample = inFlightCount_.load(std::memory_order_acquire) == 0;
+    if (needFaultSample) {
+        sampledFaults = gpu_.faults();
+    }
     std::unique_lock<std::mutex> g(lock_);  // the fences of one queue are handed out in commit order
+    if (needFaultSample) {
+        if (!observedFaultsValid_ || sampledFaults > observedFaults_) {
+            observedFaults_ = sampledFaults;
+        }
+        observedFaultsValid_ = true;
+    }
     // (its words are in the GPU's buffer now: the memory goes to the next command buffer, a few kept at most)
     if (spareStreams_.size() < kSpareStreams) spareStreams_.push_back(cb->stream_.release());
     cb->status_ = CommandBuffer::kCommitted;
-    cb->faultsAtCommit_ = gpu_.faults();
+    cb->faultsAtCommit_ = observedFaults_;
     int e = gpu_.submit(id_, *cb->commands_, runs, cb->uses_, &cb->fence_);
     if (e != 0) {
         cb->error_ = std::string("the driver refused the submission: ") + strerror(e);
@@ -907,6 +927,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
     }
     cb->status_ = CommandBuffer::kScheduled;
     inFlight_.push_back(std::move(cb));
+    inFlightCount_.store(uint32_t(inFlight_.size()), std::memory_order_release);
     changed_.notify_all();
 }
 
@@ -959,7 +980,12 @@ void CommandQueue::waiter(const std::shared_ptr<bool>& orphaned) {
         }
         cb->finish(e == 0 ? CommandBuffer::kCompleted : CommandBuffer::kError, !poisoned);
         g.lock();
+        if (!observedFaultsValid_ || faults > observedFaults_) {
+            observedFaults_ = faults;
+        }
+        observedFaultsValid_ = true;
         inFlight_.pop_front();
+        inFlightCount_.store(uint32_t(inFlight_.size()), std::memory_order_release);
         if (poisoned) {
             cb->owner_.reset();           // (self holds the queue to the end of this turn)
         } else if (cb->commands_ != nullptr) {

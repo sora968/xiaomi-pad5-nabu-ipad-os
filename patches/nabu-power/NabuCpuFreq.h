@@ -2,6 +2,7 @@
 #ifndef NABU_CPUFREQ_H
 #define NABU_CPUFREQ_H
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* Captured nabu DT qcom,clk-cpu-osm: osm_l3_base, osm_pwrcl_base (cpu0-3),
@@ -69,12 +70,23 @@ static inline void nabu_ddr_sample(struct NabuDdrWindow *window, uint32_t period
 }
 
 #define NABU_CPUFREQ_SAMPLE_MS 8
+#define NABU_CPUFREQ_IDLE_SAMPLE_MS 24
+#define NABU_CPUFREQ_SCREEN_OFF_SAMPLE_MS 100
 #define NABU_CPUFREQ_LOAD_SAMPLES 8     /* 64 ms per-core rolling workload */
-#define NABU_CPUFREQ_UP_PERCENT 25
+#define NABU_CPUFREQ_MID_UP_PERCENT 20
+#define NABU_CPUFREQ_HIGH_UP_PERCENT 55
+#define NABU_CPUFREQ_BURST_MID_PERCENT 55
+#define NABU_CPUFREQ_BURST_HIGH_PERCENT 80
+#define NABU_CPUFREQ_UP_PERCENT 25      /* kept for legacy callers */
 #define NABU_CPUFREQ_DOWN_PERCENT 15
-#define NABU_CPUFREQ_HOLD_SAMPLES 32    /* 256 ms quiet after the rolling load falls */
+#define NABU_CPUFREQ_HIGH_HOLD_SAMPLES 24 /* 192 ms before stepping HIGH -> MID */
+#define NABU_CPUFREQ_MID_HOLD_SAMPLES 40  /* 320 ms buffer at MID before MID -> LOW */
+#define NABU_CPUFREQ_HOLD_SAMPLES 32      /* legacy quiet window */
+#define NABU_CPUFREQ_IDLE_BACKOFF_SAMPLES 64
 #define NABU_THERMAL_EVERY_SAMPLES 25   /* 200 ms */
 #define NABU_CPUFREQ_REPORT_SAMPLES 625 /* 5 s */
+
+enum { NABU_PERF_LOW = 0, NABU_PERF_MID = 1, NABU_PERF_HIGH = 2 };
 
 struct NabuOsmTable {
     uint32_t khz[NABU_OSM_LUT_ROWS];
@@ -98,16 +110,16 @@ static inline void nabu_osm_decode(const uint32_t *words, uint32_t stock_max_khz
         if (i && khz == table->khz[i - 1]) break;
         table->khz[i] = khz;
         table->cores[i] = cores;
-        table->rows = i + 1;
+        table->rows = (uint8_t)(i + 1);
         if (cores > most) most = cores;
     }
     uint32_t low = UINT32_MAX, warm = 0, high = 0;
     for (unsigned i = 0; i < table->rows; i++) {
         uint32_t khz = table->khz[i];
         if (table->cores[i] != most || khz > stock_max_khz) continue;
-        if (khz < low) { low = khz; table->low = i; }
-        if (khz >= high) { high = khz; table->high = i; }
-        if (khz <= stock_max_khz / 3 * 2 && khz >= warm) { warm = khz; table->warm = i; }
+        if (khz < low) { low = khz; table->low = (uint8_t)i; }
+        if (khz >= high) { high = khz; table->high = (uint8_t)i; }
+        if (khz <= stock_max_khz / 3 * 2 && khz >= warm) { warm = khz; table->warm = (uint8_t)i; }
     }
 }
 
@@ -170,23 +182,67 @@ static inline uint32_t nabu_cpu_pressure(uint32_t peak, uint32_t total)
     return peak > shared ? peak : shared;
 }
 
-/* One sample of the smoothed domain pressure. Up at once, down after quiet. */
+/* One sample of the smoothed domain pressure + instant single-sample burst.
+ * Scales across LOW / MID(warm) / HIGH to prevent 1% low-frame drops on sudden
+ * UI/scroll onset while avoiding max-voltage spikes during light 120 Hz loads. */
 struct NabuCpuDemand {
-    bool high;
+    bool high;      /* true whenever level > NABU_PERF_LOW */
+    uint8_t level;  /* NABU_PERF_LOW, NABU_PERF_MID, or NABU_PERF_HIGH */
     uint16_t quiet;
 };
 
+static inline void nabu_cpu_demand_step(struct NabuCpuDemand *demand,
+                                        uint32_t rolling_percent,
+                                        uint32_t instant_percent)
+{
+    if (demand->high && demand->level == NABU_PERF_LOW)
+        demand->level = NABU_PERF_HIGH;
+
+    if (rolling_percent >= NABU_CPUFREQ_HIGH_UP_PERCENT ||
+        instant_percent >= NABU_CPUFREQ_BURST_HIGH_PERCENT) {
+        demand->level = NABU_PERF_HIGH;
+        demand->quiet = 0;
+    } else if (rolling_percent >= NABU_CPUFREQ_MID_UP_PERCENT ||
+               instant_percent >= NABU_CPUFREQ_BURST_MID_PERCENT) {
+        if (demand->level < NABU_PERF_MID) {
+            demand->level = NABU_PERF_MID;
+            demand->quiet = 0;
+        } else if (demand->level == NABU_PERF_HIGH) {
+            if (++demand->quiet >= NABU_CPUFREQ_HIGH_HOLD_SAMPLES) {
+                demand->level = NABU_PERF_MID;
+                demand->quiet = 0;
+            }
+        } else {
+            demand->quiet = 0;
+        }
+    } else if (rolling_percent >= NABU_CPUFREQ_DOWN_PERCENT) {
+        if (demand->level == NABU_PERF_HIGH) {
+            if (++demand->quiet >= NABU_CPUFREQ_HIGH_HOLD_SAMPLES) {
+                demand->level = NABU_PERF_MID;
+                demand->quiet = 0;
+            }
+        } else if (demand->level == NABU_PERF_MID) {
+            demand->quiet = 0;
+        }
+    } else {
+        if (demand->level == NABU_PERF_HIGH) {
+            if (++demand->quiet >= NABU_CPUFREQ_HIGH_HOLD_SAMPLES) {
+                demand->level = NABU_PERF_MID;
+                demand->quiet = 0;
+            }
+        } else if (demand->level == NABU_PERF_MID) {
+            if (++demand->quiet >= NABU_CPUFREQ_MID_HOLD_SAMPLES) {
+                demand->level = NABU_PERF_LOW;
+                demand->quiet = 0;
+            }
+        }
+    }
+    demand->high = demand->level != NABU_PERF_LOW;
+}
+
 static inline void nabu_cpu_demand(struct NabuCpuDemand *demand, uint32_t busiest_percent)
 {
-    if (busiest_percent >= NABU_CPUFREQ_UP_PERCENT) {
-        demand->high = true;
-        demand->quiet = 0;
-    } else if (busiest_percent >= NABU_CPUFREQ_DOWN_PERCENT) {
-        demand->quiet = 0;
-    } else if (demand->high && ++demand->quiet >= NABU_CPUFREQ_HOLD_SAMPLES) {
-        demand->high = false;
-        demand->quiet = 0;
-    }
+    nabu_cpu_demand_step(demand, busiest_percent, 0);
 }
 
 /* The hottest of the sensors that hold a reading; a sensor between two
@@ -213,44 +269,102 @@ static inline unsigned nabu_thermal_level(unsigned level, int32_t tenths)
     return level == NABU_THERMAL_WARM && tenths >= 850 ? NABU_THERMAL_WARM : NABU_THERMAL_NORMAL;
 }
 
+static inline uint32_t nabu_osm_row_for_level(const struct NabuOsmTable *table,
+                                              unsigned level, unsigned thermal)
+{
+    if (level == NABU_PERF_LOW || thermal == NABU_THERMAL_HOT) return table->low;
+    if (level == NABU_PERF_MID || thermal == NABU_THERMAL_WARM) return table->warm;
+    return table->high;
+}
+
 static inline uint32_t nabu_osm_row(const struct NabuOsmTable *table, bool high, unsigned thermal)
 {
-    if (!high || thermal == NABU_THERMAL_HOT) return table->low;
-    return thermal == NABU_THERMAL_WARM ? table->warm : table->high;
+    return nabu_osm_row_for_level(table, high ? NABU_PERF_HIGH : NABU_PERF_LOW, thermal);
 }
 
 /* The small cores follow their own busiest core. The scheduler moves a thread
  * between the big cores and the prime core, so those two domains share one
- * demand. L3 is high while either demand is. pinned (nabu-cpufreq=2) keeps
- * every domain high; the thermal cap applies in both modes. */
+ * demand. L3 tracks the higher of small/fast demand. pinned (nabu-cpufreq=2)
+ * keeps every domain at HIGH; screen_off caps big/prime/L3 to LOW and relaxes
+ * polling to 100 ms to cut standby drain. */
 struct NabuCpuFreq {
     struct NabuOsmTable table[NABU_OSM_DOMAINS];
     struct NabuCpuDemand small, fast;
     unsigned thermal;
     uint32_t row[NABU_OSM_DOMAINS];
     bool pinned;
+    bool screen_off;
+    uint16_t idle_samples;
 };
 
-/* busiest[d]: this sample's busiest core of CPU domain d, percent. Returns
- * bit d for each domain whose row[d] is now a different request. */
-static inline unsigned nabu_cpufreq_step(struct NabuCpuFreq *freq, const uint32_t *busiest)
+static inline uint32_t nabu_cpufreq_sample_ms(const struct NabuCpuFreq *freq)
 {
-    uint32_t fast = busiest[NABU_OSM_BIG] > busiest[NABU_OSM_PRIME] ?
+    if (freq->screen_off) return NABU_CPUFREQ_SCREEN_OFF_SAMPLE_MS;
+    if (!freq->pinned && freq->idle_samples >= NABU_CPUFREQ_IDLE_BACKOFF_SAMPLES)
+        return NABU_CPUFREQ_IDLE_SAMPLE_MS;
+    return NABU_CPUFREQ_SAMPLE_MS;
+}
+
+/* busiest[d]: smoothed rolling pressure of domain d; instant[d]: single-sample
+ * peak load of domain d (optional, may be NULL). Returns bit d for each domain
+ * whose row[d] is now a different request. */
+static inline unsigned nabu_cpufreq_step_ex(struct NabuCpuFreq *freq,
+                                            const uint32_t *busiest,
+                                            const uint32_t *instant)
+{
+    uint32_t fast_roll = busiest[NABU_OSM_BIG] > busiest[NABU_OSM_PRIME] ?
         busiest[NABU_OSM_BIG] : busiest[NABU_OSM_PRIME];
-    nabu_cpu_demand(&freq->small, busiest[NABU_OSM_SMALL]);
-    nabu_cpu_demand(&freq->fast, fast);
-    bool high[NABU_OSM_DOMAINS];
-    high[NABU_OSM_SMALL] = freq->pinned || freq->small.high;
-    high[NABU_OSM_BIG] = high[NABU_OSM_PRIME] = freq->pinned || freq->fast.high;
-    high[NABU_OSM_L3] = high[NABU_OSM_SMALL] || high[NABU_OSM_BIG];
+    uint32_t small_inst = instant ? instant[NABU_OSM_SMALL] : 0;
+    uint32_t fast_inst = 0;
+    if (instant) {
+        fast_inst = instant[NABU_OSM_BIG] > instant[NABU_OSM_PRIME] ?
+            instant[NABU_OSM_BIG] : instant[NABU_OSM_PRIME];
+    }
+
+    unsigned target[NABU_OSM_DOMAINS];
+    if (freq->screen_off) {
+        /* Standby: pin big/prime/L3 to LOW; allow small cores up to MID only
+         * if sustained background work saturates them. */
+        freq->fast.level = NABU_PERF_LOW;
+        freq->fast.high = false;
+        freq->fast.quiet = 0;
+        nabu_cpu_demand_step(&freq->small, busiest[NABU_OSM_SMALL], 0);
+        if (freq->small.level > NABU_PERF_MID) freq->small.level = NABU_PERF_MID;
+        freq->small.high = freq->small.level != NABU_PERF_LOW;
+        target[NABU_OSM_SMALL] = freq->small.level;
+        target[NABU_OSM_BIG] = NABU_PERF_LOW;
+        target[NABU_OSM_PRIME] = NABU_PERF_LOW;
+        target[NABU_OSM_L3] = NABU_PERF_LOW;
+        freq->idle_samples = NABU_CPUFREQ_IDLE_BACKOFF_SAMPLES;
+    } else {
+        nabu_cpu_demand_step(&freq->small, busiest[NABU_OSM_SMALL], small_inst);
+        nabu_cpu_demand_step(&freq->fast, fast_roll, fast_inst);
+        target[NABU_OSM_SMALL] = freq->pinned ? NABU_PERF_HIGH : freq->small.level;
+        target[NABU_OSM_BIG] = target[NABU_OSM_PRIME] =
+            freq->pinned ? NABU_PERF_HIGH : freq->fast.level;
+        target[NABU_OSM_L3] = target[NABU_OSM_SMALL] > target[NABU_OSM_BIG] ?
+            target[NABU_OSM_SMALL] : target[NABU_OSM_BIG];
+        if (!freq->pinned && target[NABU_OSM_L3] == NABU_PERF_LOW) {
+            if (freq->idle_samples < NABU_CPUFREQ_IDLE_BACKOFF_SAMPLES)
+                freq->idle_samples++;
+        } else {
+            freq->idle_samples = 0;
+        }
+    }
+
     unsigned changed = 0;
     for (unsigned d = 0; d < NABU_OSM_DOMAINS; d++) {
-        uint32_t row = nabu_osm_row(&freq->table[d], high[d], freq->thermal);
+        uint32_t row = nabu_osm_row_for_level(&freq->table[d], target[d], freq->thermal);
         if (row != freq->row[d]) {
             freq->row[d] = row;
             changed |= 1u << d;
         }
     }
     return changed;
+}
+
+static inline unsigned nabu_cpufreq_step(struct NabuCpuFreq *freq, const uint32_t *busiest)
+{
+    return nabu_cpufreq_step_ex(freq, busiest, NULL);
 }
 #endif

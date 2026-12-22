@@ -13,7 +13,13 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" bool ml_cpu_idle_time(int, uint64_t *);
 
 static struct NabuCpuFreq freq;
+static volatile uint32_t g_display_on = 1;
 static const char *const domain_names[NABU_OSM_DOMAINS] = { "l3", "small", "big", "prime" };
+
+extern "C" void nabu_cpufreq_set_display_power(bool on)
+{
+    __atomic_store_n(&g_display_on, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
 
 static uint32_t current_core(void)
 {
@@ -79,6 +85,7 @@ static void cpufreq_thread(void *, wait_result_t)
     }
     /* Startup is busy: begin at the high rows and let the quiet hold lower them. */
     freq.small.high = freq.fast.high = true;
+    freq.small.level = freq.fast.level = NABU_PERF_HIGH;
     const uint32_t core_before = current_core(), speed_before = loop_speed();
 
     uint64_t idle_before[8] = {}, then = mach_absolute_time();
@@ -87,6 +94,7 @@ static void cpufreq_thread(void *, wait_result_t)
     uint32_t peak[NABU_OSM_DOMAINS] = {}, low_samples[NABU_OSM_DOMAINS] = {}, switches = 0;
     int32_t tenths = 0;
     for (unsigned sample = 0;; sample++) {
+        freq.screen_off = __atomic_load_n(&g_display_on, __ATOMIC_ACQUIRE) == 0;
         if (sample % NABU_THERMAL_EVERY_SAMPLES == 0) {
             const unsigned level = freq.thermal;
             tenths = hottest_cpu(tsens);
@@ -94,7 +102,8 @@ static void cpufreq_thread(void *, wait_result_t)
             if (level != freq.thermal)
                 IOLog("NABU CPUFREQ: thermal level %u->%u hottest=%d tenths\n", level, freq.thermal, tenths);
         }
-        uint32_t busiest[NABU_OSM_DOMAINS] = {}, total[NABU_OSM_DOMAINS] = {}, core_load[8] = {};
+        uint32_t busiest[NABU_OSM_DOMAINS] = {}, instant[NABU_OSM_DOMAINS] = {};
+        uint32_t total[NABU_OSM_DOMAINS] = {}, core_load[8] = {};
         uint64_t domain_busy[NABU_OSM_DOMAINS] = {};
         const uint64_t now = mach_absolute_time();
         const uint64_t elapsed = now - then;
@@ -111,9 +120,11 @@ static void cpufreq_thread(void *, wait_result_t)
         nabu_cpu_load_sample(&load_window, elapsed, idle_delta, topology->num_cpus, core_load);
         for (unsigned i = 0; i < topology->num_cpus; i++) {
             const uint32_t busy = core_load[i];
+            const uint32_t inst = nabu_cpu_busy_percent(elapsed, idle_delta[i]);
             const unsigned d = nabu_cpu_domain(topology->cpus[i].phys_id);
             domain_busy[d] += load_window.total_busy[i];
             if (busy > busiest[d]) busiest[d] = busy;
+            if (inst > instant[d]) instant[d] = inst;
             if (busy > peak[d]) peak[d] = busy;
         }
         for (unsigned d = 0; d < NABU_OSM_DOMAINS; d++)
@@ -128,7 +139,7 @@ static void cpufreq_thread(void *, wait_result_t)
         busiest[NABU_OSM_BIG] = nabu_cpu_pressure(fast_peak, fast_total);
         then = now;
         if (mccc) nabu_ddr_sample(&ddr, mccc[NABU_MCCC_PERIOD / 4]);
-        const unsigned changed = nabu_cpufreq_step(&freq, busiest);
+        const unsigned changed = nabu_cpufreq_step_ex(&freq, busiest, instant);
         for (unsigned d = 0; d < NABU_OSM_DOMAINS; d++) {
             if (!(changed & (1u << d))) continue;
             nabu_osm_request(regs[d], nabu_osm_cores[d], freq.row[d]);
@@ -142,17 +153,17 @@ static void cpufreq_thread(void *, wait_result_t)
             IOLog("NABU CPUFREQ: mode=%u first requests=%#x loop/ms before=%u on core %u after=%u on core %u\n",
                   freq.pinned ? 2 : 1, changed, speed_before, core_before, loop_speed(), current_core());
         }
-        if (sample % NABU_CPUFREQ_REPORT_SAMPLES == NABU_CPUFREQ_REPORT_SAMPLES - 1) {
+        if (!freq.screen_off && sample % NABU_CPUFREQ_REPORT_SAMPLES == NABU_CPUFREQ_REPORT_SAMPLES - 1) {
             IOLog("NABU CPUFREQ: request l3/small/big/prime=%u/%u/%u/%u kHz row-readback=%u/%u/%u/%u "
                   "peak-window-busy small/big/prime=%u/%u/%u%% low-samples=%u/%u/%u/%u of %u "
-                  "thermal=%u hottest=%d tenths switches=%u\n",
+                  "thermal=%u hottest=%d tenths switches=%u sample-ms=%u\n",
                   freq.table[0].khz[freq.row[0]], freq.table[1].khz[freq.row[1]],
                   freq.table[2].khz[freq.row[2]], freq.table[3].khz[freq.row[3]],
                   regs[0][NABU_OSM_PERF_STATE / 4], regs[1][NABU_OSM_PERF_STATE / 4],
                   regs[2][NABU_OSM_PERF_STATE / 4], regs[3][NABU_OSM_PERF_STATE / 4],
                   peak[NABU_OSM_SMALL], peak[NABU_OSM_BIG], peak[NABU_OSM_PRIME],
                   low_samples[0], low_samples[1], low_samples[2], low_samples[3], NABU_CPUFREQ_REPORT_SAMPLES,
-                  freq.thermal, tenths, switches);
+                  freq.thermal, tenths, switches, nabu_cpufreq_sample_ms(&freq));
             for (unsigned d = 0; d < NABU_OSM_DOMAINS; d++) { peak[d] = 0; low_samples[d] = 0; }
             if (mccc) {
                 IOLog("NABU DDR: clock low/high/last=%u/%u/%u kHz period=%u ps over 5 s\n",
@@ -160,7 +171,7 @@ static void cpufreq_thread(void *, wait_result_t)
                 ddr = {};
             }
         }
-        IOSleep(NABU_CPUFREQ_SAMPLE_MS);
+        IOSleep(nabu_cpufreq_sample_ms(&freq));
     }
 }
 

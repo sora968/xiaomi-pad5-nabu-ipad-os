@@ -63,9 +63,12 @@ public:
             if(e.cost[1].n<3)gm=!hasPendingProbe(queue,e.serial);
             else {
                 gm=better(e.cost[0],e.cost[1]);
-                // A bounded exploration follows a stable decision. Never have
-                // two speculative GMEM passes for the same context in flight.
-                if(e.choices%64==0)gm=!gm;
+                // Back off exploration when the cost gap is large enough to
+                // cause visible 1% low-frame spikes (120 Hz frame budget).
+                const double faster=std::min(e.cost[0].us,e.cost[1].us);
+                const double slower=std::max(e.cost[0].us,e.cost[1].us);
+                const uint64_t probeEvery=(slower-faster>=1500.&&slower>=faster*2.0)?512u:128u;
+                if(e.choices%probeEvery==0)gm=!gm;
                 if(gm&&!better(e.cost[0],e.cost[1])&&hasPendingProbe(queue,e.serial))gm=false;
             }
         }

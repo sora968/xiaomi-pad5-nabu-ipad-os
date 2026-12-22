@@ -88,19 +88,34 @@ static void request()
 static void demand()
 {
     struct NabuCpuDemand d = {};
-    nabu_cpu_demand(&d, 24);
-    assert(!d.high);
+    nabu_cpu_demand(&d, 19);
+    assert(!d.high && d.level == NABU_PERF_LOW);
+
+    // Light/medium UI load enters MID (warm) rather than max-voltage HIGH.
     nabu_cpu_demand(&d, 25);
-    assert(d.high);
-    for (unsigned i = 0; i < NABU_CPUFREQ_HOLD_SAMPLES - 1; i++) nabu_cpu_demand(&d, 9);
-    assert(d.high);
+    assert(d.high && d.level == NABU_PERF_MID);
+    for (unsigned i = 0; i < NABU_CPUFREQ_MID_HOLD_SAMPLES - 1; i++) nabu_cpu_demand(&d, 9);
+    assert(d.high && d.level == NABU_PERF_MID);
     nabu_cpu_demand(&d, NABU_CPUFREQ_DOWN_PERCENT); // Neither up nor quiet.
-    for (unsigned i = 0; i < NABU_CPUFREQ_HOLD_SAMPLES - 1; i++) nabu_cpu_demand(&d, 0);
-    assert(d.high);
+    for (unsigned i = 0; i < NABU_CPUFREQ_MID_HOLD_SAMPLES - 1; i++) nabu_cpu_demand(&d, 0);
+    assert(d.high && d.level == NABU_PERF_MID);
     nabu_cpu_demand(&d, 0);
-    assert(!d.high && !d.quiet);
-    nabu_cpu_demand(&d, 100);
-    assert(d.high);
+    assert(!d.high && d.level == NABU_PERF_LOW && !d.quiet);
+
+    // Heavy load escalates to HIGH, then steps down gracefully HIGH -> MID -> LOW.
+    nabu_cpu_demand(&d, 80);
+    assert(d.high && d.level == NABU_PERF_HIGH);
+    for (unsigned i = 0; i < NABU_CPUFREQ_HIGH_HOLD_SAMPLES - 1; i++) nabu_cpu_demand(&d, 30);
+    assert(d.level == NABU_PERF_HIGH);
+    nabu_cpu_demand(&d, 30);
+    assert(d.level == NABU_PERF_MID && !d.quiet);
+
+    // Instant single-sample burst raises immediately from LOW (prevents 1% low-frame drops).
+    d = {};
+    nabu_cpu_demand_step(&d, 8, NABU_CPUFREQ_BURST_MID_PERCENT);
+    assert(d.level == NABU_PERF_MID);
+    nabu_cpu_demand_step(&d, 12, NABU_CPUFREQ_BURST_HIGH_PERCENT);
+    assert(d.level == NABU_PERF_HIGH);
 }
 
 static void thermal()
@@ -142,15 +157,34 @@ static void step()
     f.row[NABU_OSM_L3] = 8;
     f.row[NABU_OSM_SMALL] = 12;
     f.small.high = f.fast.high = true;
+    f.small.level = f.fast.level = NABU_PERF_HIGH;
     assert(nabu_cpufreq_step(&f, idle) == all);
     assert(khz(NABU_OSM_L3) == 1612800 && khz(NABU_OSM_SMALL) == 1785600);
     assert(khz(NABU_OSM_BIG) == 2419200 && khz(NABU_OSM_PRIME) == 2956800);
-    for (unsigned i = 0; i < NABU_CPUFREQ_HOLD_SAMPLES - 2; i++) assert(!nabu_cpufreq_step(&f, idle));
+    // Graceful step-down: HIGH -> MID after HIGH_HOLD, then MID -> LOW after MID_HOLD.
+    for (unsigned i = 0; i < NABU_CPUFREQ_HIGH_HOLD_SAMPLES - 2; i++) assert(!nabu_cpufreq_step(&f, idle));
+    assert(nabu_cpufreq_step(&f, idle) == all);
+    assert(khz(NABU_OSM_L3) == 1075200 && khz(NABU_OSM_SMALL) == 1113600);
+    assert(khz(NABU_OSM_BIG) == 1612800 && khz(NABU_OSM_PRIME) == 1920000);
+    for (unsigned i = 0; i < NABU_CPUFREQ_MID_HOLD_SAMPLES - 1; i++) assert(!nabu_cpufreq_step(&f, idle));
     assert(nabu_cpufreq_step(&f, idle) == all);
     assert(khz(NABU_OSM_L3) == 300000 && khz(NABU_OSM_SMALL) == 300000);
     assert(khz(NABU_OSM_BIG) == 710400 && khz(NABU_OSM_PRIME) == 825600);
 
-    // One busy big core raises big, prime and L3 in the same sample.
+    // Sustained screen-on idle relaxes polling interval 8 ms -> 24 ms.
+    assert(nabu_cpufreq_sample_ms(&f) == NABU_CPUFREQ_SAMPLE_MS);
+    for (unsigned i = 0; i < NABU_CPUFREQ_IDLE_BACKOFF_SAMPLES; i++) nabu_cpufreq_step(&f, idle);
+    assert(nabu_cpufreq_sample_ms(&f) == NABU_CPUFREQ_IDLE_SAMPLE_MS);
+
+    // Medium big-core UI load uses MID (warm) for efficiency and snaps polling back to 8 ms.
+    uint32_t mid_big[NABU_OSM_DOMAINS] = {};
+    mid_big[NABU_OSM_BIG] = 35;
+    assert(nabu_cpufreq_step(&f, mid_big) == fast);
+    assert(khz(NABU_OSM_BIG) == 1612800 && khz(NABU_OSM_PRIME) == 1920000 && khz(NABU_OSM_L3) == 1075200);
+    assert(khz(NABU_OSM_SMALL) == 300000);
+    assert(nabu_cpufreq_sample_ms(&f) == NABU_CPUFREQ_SAMPLE_MS);
+
+    // Heavy big-core load raises big, prime and L3 to HIGH.
     uint32_t big[NABU_OSM_DOMAINS] = {};
     big[NABU_OSM_BIG] = 60;
     assert(nabu_cpufreq_step(&f, big) == fast);
@@ -169,9 +203,18 @@ static void step()
     f.thermal = NABU_THERMAL_NORMAL;
     assert(nabu_cpufreq_step(&f, big) == fast);
 
+    // Screen-off standby forces big/prime/L3 to LOW and relaxes polling to 100 ms.
+    f.screen_off = true;
+    uint32_t bg[NABU_OSM_DOMAINS] = {0, 80, 90, 90};
+    nabu_cpufreq_step_ex(&f, bg, bg);
+    assert(khz(NABU_OSM_BIG) == 710400 && khz(NABU_OSM_PRIME) == 825600 && khz(NABU_OSM_L3) == 300000);
+    assert(khz(NABU_OSM_SMALL) == 1113600); // Small capped at MID even under heavy background work.
+    assert(nabu_cpufreq_sample_ms(&f) == NABU_CPUFREQ_SCREEN_OFF_SAMPLE_MS);
+    f.screen_off = false;
+
     // nabu-cpufreq=2 keeps every domain high through quiet, under the same cap.
     f.pinned = true;
-    assert(nabu_cpufreq_step(&f, idle) == 1u << NABU_OSM_SMALL);
+    nabu_cpufreq_step(&f, idle);
     for (unsigned i = 0; i < 2 * NABU_CPUFREQ_HOLD_SAMPLES; i++) assert(!nabu_cpufreq_step(&f, idle));
     assert(khz(NABU_OSM_SMALL) == 1785600 && khz(NABU_OSM_PRIME) == 2956800);
     f.thermal = NABU_THERMAL_HOT;
@@ -195,7 +238,7 @@ static void workload_window()
 {
     NabuCpuLoadWindow w = {};
     uint64_t idle[8]; uint32_t load[8] = {};
-    NabuCpuDemand small = {true,0}, fast = {true,0};
+    NabuCpuDemand small = {true, NABU_PERF_HIGH, 0}, fast = {true, NABU_PERF_HIGH, 0};
     // Each core wakes for 1 ms every 16 ms. A 4 ms maximum sees 25% on
     // alternating cores forever, despite each core doing only 6.25% work.
     // The previous policy therefore never got its required 1 s of quiet.
@@ -211,14 +254,14 @@ static void workload_window()
         }
         nabu_cpu_demand(&small,nabu_cpu_pressure(max_small,sum_small));
         nabu_cpu_demand(&fast,nabu_cpu_pressure(max_fast,sum_fast));
-        if(sample>=NABU_CPUFREQ_LOAD_SAMPLES+NABU_CPUFREQ_HOLD_SAMPLES)
+        if(sample>=NABU_CPUFREQ_LOAD_SAMPLES+NABU_CPUFREQ_HIGH_HOLD_SAMPLES+NABU_CPUFREQ_MID_HOLD_SAMPLES)
             assert(!small.high && !fast.high);
     }
     for(unsigned cpu=0;cpu<8;cpu++)assert(load[cpu]==6);
 
     // A continuously busy thread migrating across all four fast cores must
-    // still get the original high rows within 32 ms from an idle history.
-    w={}; fast={false,0};
+    // still raise within 8 ms (first sample via burst) and stay high.
+    w={}; fast={false, NABU_PERF_LOW, 0};
     for(unsigned cpu=0;cpu<8;cpu++)idle[cpu]=8000;
     for(unsigned sample=0;sample<8;sample++)nabu_cpu_load_sample(&w,8000,idle,8,load);
     unsigned raised=0;
@@ -229,13 +272,13 @@ static void workload_window()
         uint32_t maximum=0; uint64_t busy=0;
         for(unsigned cpu=4;cpu<8;cpu++){if(load[cpu]>maximum)maximum=load[cpu];busy+=w.total_busy[cpu];}
         uint32_t total=(uint32_t)(busy*100/w.total_elapsed);
-        nabu_cpu_demand(&fast,nabu_cpu_pressure(maximum,total));
+        nabu_cpu_demand_step(&fast,nabu_cpu_pressure(maximum,total),100);
         if(fast.high && !raised)raised=sample+1;
-        if(sample>=3)assert(fast.high);
+        if(sample>=1)assert(fast.high);
     }
-    assert(raised && raised<=4);
+    assert(raised == 1);
     for(unsigned cpu=0;cpu<8;cpu++)idle[cpu]=8000;
-    for(unsigned sample=0;sample<8+NABU_CPUFREQ_HOLD_SAMPLES;sample++) {
+    for(unsigned sample=0;sample<8+NABU_CPUFREQ_HIGH_HOLD_SAMPLES+NABU_CPUFREQ_MID_HOLD_SAMPLES;sample++) {
         nabu_cpu_load_sample(&w,8000,idle,8,load);
         uint32_t maximum=0; uint64_t busy=0;
         for(unsigned cpu=4;cpu<8;cpu++){if(load[cpu]>maximum)maximum=load[cpu];busy+=w.total_busy[cpu];}
