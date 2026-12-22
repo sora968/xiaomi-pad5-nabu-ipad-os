@@ -483,6 +483,45 @@ jobs:
           }
           (out / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
           print(json.dumps(manifest, indent=2), flush=True)
+
+          # Also build & sign real-device Adreno 640 benchmark + bindfs swap helper
+          bench_src = hak / "tools/nabu_metal_bench.m"
+          bench_bin = out / "nabu-metal-bench"
+          print(f"Building {bench_bin}...", flush=True)
+          run_checked([
+              str(ios_bin / "ios-clang"),
+              "-x", "objective-c", "-fobjc-runtime=ios-16.5.0", "-fno-objc-arc",
+              "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
+              "-Wl,-no_adhoc_codesign",
+              str(bench_src),
+              "-lobjc", "-framework", "Foundation", "-framework", "Metal", "-framework", "IOKit",
+              "-o", str(bench_bin),
+          ], "build nabu-metal-bench")
+          bench_ent = out / "bench-entitlements.plist"
+          bench_ent.write_text(
+              '<?xml version="1.0" encoding="UTF-8"?>\n'
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+              '<plist version="1.0">\n'
+              '<dict>\n'
+              '\t<key>com.apple.private.bindfs-allow</key>\n'
+              '\t<true/>\n'
+              '\t<key>com.apple.private.security.no-container</key>\n'
+              '\t<true/>\n'
+              '\t<key>com.apple.security.iokit-user-client-class</key>\n'
+              '\t<array>\n'
+              '\t\t<string>AGXDeviceUserClient</string>\n'
+              '\t</array>\n'
+              '\t<key>com.apple.security.ts.opengl-or-metal</key>\n'
+              '\t<true/>\n'
+              '\t<key>platform-application</key>\n'
+              '\t<true/>\n'
+              '</dict>\n'
+              '</plist>\n',
+              encoding="utf-8",
+          )
+          run_checked([
+              str(ldid_bin), "-Iorg.nabu.metal-bench", "-Hsha256", "-Cadhoc", f"-S{bench_ent}", str(bench_bin),
+          ], "ldid codesign nabu-metal-bench")
           PY
 
       - name: Upload built driver artifact
@@ -491,6 +530,7 @@ jobs:
           name: libhackios001-metal-arm64-ios165
           path: |
             out/hakios-metal-ios/libhackios001-metal.dylib
+            out/hakios-metal-ios/nabu-metal-bench
             out/hakios-metal-ios/SHA256SUMS.txt
             out/hakios-metal-ios/build-manifest.json
           retention-days: 30
@@ -508,5 +548,6 @@ jobs:
           fi
           gh release upload "$TAG" --clobber \
             out/hakios-metal-ios/libhackios001-metal.dylib \
+            out/hakios-metal-ios/nabu-metal-bench \
             out/hakios-metal-ios/SHA256SUMS.txt \
             out/hakios-metal-ios/build-manifest.json
