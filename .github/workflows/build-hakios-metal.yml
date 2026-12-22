@@ -17,17 +17,25 @@ concurrency:
 jobs:
   build-metal-driver:
     name: Build libhackios001-metal.dylib (arm64 iOS 16.5)
-    runs-on: macos-latest
-    timeout-minutes: 35
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Bison and Flex
+      - name: Install Clang 18, LLD 18, Meson, Ninja, Bison, Flex, and ldid deps
         run: |
-          brew install bison flex
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix flex)/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang-18 lld-18 llvm-18 \
+            bison flex python3-venv pkg-config \
+            libssl-dev libplist-dev
+
+      - name: Build Procursus ldid for 4KB-page iOS ad-hoc signing
+        run: |
+          git clone --depth 1 https://github.com/ProcursusTeam/ldid.git "$RUNNER_TEMP/ldid"
+          make -C "$RUNNER_TEMP/ldid" -j"$(nproc)"
+          test -x "$RUNNER_TEMP/ldid/ldid"
 
       - name: Fetch Theos iPhoneOS16.5.sdk
         run: |
@@ -42,6 +50,7 @@ jobs:
           test -d "$SDK/System/Library/Frameworks/IOKit.framework"
           test -d "$SDK/System/Library/Frameworks/Metal.framework"
           test -d "$SDK/System/Library/Frameworks/IOSurface.framework"
+          test -d "$SDK/usr/include/c++/v1"
           echo "IOS_SDK=$SDK" >> "$GITHUB_ENV"
 
       - name: Compute Mesa compiler cache key
@@ -57,7 +66,7 @@ jobs:
             experiments/hakios/tools/mesa/ir3-ssbo-subdword.patch \
             experiments/hakios/tools/mesa/air/* \
             experiments/hakios/tools/mesa/hakios-drm/* \
-            | shasum -a 256 | awk '{print $1}')
+            | sha256sum | awk '{print $1}')
           echo "stamp=$STAMP" >> "$GITHUB_OUTPUT"
 
       - name: Cache Mesa 25.0.7 arm64 iOS archives
@@ -67,7 +76,7 @@ jobs:
           path: |
             ${{ runner.temp }}/mesa-ios/mesa-25.0.7
             ${{ runner.temp }}/mesa-ios/build-arm64
-          key: mesa-25.0.7-ios165-arm64-${{ steps.mesa-key.outputs.stamp }}
+          key: mesa-25.0.7-ubuntu-ios165-arm64-${{ steps.mesa-key.outputs.stamp }}
 
       - name: Build Mesa 25.0.7 AIR/IR3 compiler archives for arm64 iOS 16.5
         if: steps.mesa-cache.outputs.cache-hit != 'true'
@@ -75,13 +84,19 @@ jobs:
           set -euo pipefail
           HERE="$PWD/experiments/hakios/tools"
           B="$RUNNER_TEMP/mesa-ios"
-          mkdir -p "$B"
+          mkdir -p "$B/bin"
           cd "$B"
+
+          cat > "$B/bin/darwin-ar" <<'EOF'
+          #!/bin/sh
+          exec llvm-ar-18 --format=darwin "$@"
+          EOF
+          chmod +x "$B/bin/darwin-ar"
 
           VERSION=25.0.7
           SHA256=592272df3cf01e85e7db300c449df5061092574d099da275d19e97ef0510f8a6
           curl -sL --fail --retry 3 -o "mesa-$VERSION.tar.xz" "https://archive.mesa3d.org/mesa-$VERSION.tar.xz"
-          echo "$SHA256  mesa-$VERSION.tar.xz" | shasum -a 256 -c -s
+          echo "$SHA256  mesa-$VERSION.tar.xz" | sha256sum -c --quiet
           rm -rf "mesa-$VERSION" build-arm64
           tar xJf "mesa-$VERSION.tar.xz"
 
@@ -104,22 +119,16 @@ jobs:
 
           python3 -m venv "$B/venv"
           "$B/venv/bin/pip" -q install meson ninja mako pyyaml packaging
-          export PATH="$B/venv/bin:$PATH"
-
-          CC_BIN=$(xcrun --find clang)
-          CXX_BIN=$(xcrun --find clang++)
-          AR_BIN=$(xcrun --find ar)
-          RANLIB_BIN=$(xcrun --find ranlib)
-          STRIP_BIN=$(xcrun --find strip)
+          export PATH="$B/venv/bin:$B/bin:$PATH"
 
           cat > "$B/cross-arm64.ini" <<INI
           [binaries]
-          c = ['$CC_BIN', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-D_DARWIN_C_SOURCE']
-          cpp = ['$CXX_BIN', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit']
-          objc = ['$CC_BIN', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-D_DARWIN_C_SOURCE']
-          ar = '$AR_BIN'
-          ranlib = '$RANLIB_BIN'
-          strip = '$STRIP_BIN'
+          c = ['clang-18', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-D_DARWIN_C_SOURCE', '--ld-path=/usr/bin/ld64.lld-18']
+          cpp = ['clang++-18', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-stdlib=libc++', '-D_DARWIN_C_SOURCE', '-fuse-cxa-atexit', '--ld-path=/usr/bin/ld64.lld-18']
+          objc = ['clang-18', '-target', 'arm64-apple-ios16.5', '-isysroot', '$IOS_SDK', '-D_DARWIN_C_SOURCE', '--ld-path=/usr/bin/ld64.lld-18']
+          ar = '$B/bin/darwin-ar'
+          ranlib = 'llvm-ranlib-18'
+          strip = 'llvm-strip-18'
           pkg-config = 'false'
 
           [host_machine]
@@ -151,21 +160,19 @@ jobs:
             test -s "build-arm64/$a"
           done
 
-      - name: Build and sign libhackios001-metal.dylib (19 objects + Mesa AIR/IR3)
+      - name: Build, sign, and verify libhackios001-metal.dylib (19 objects + Mesa AIR/IR3)
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, shlex, subprocess, sys
+          import hashlib, json, os, pathlib, shlex, struct, subprocess
 
           hak = pathlib.Path(os.getcwd()) / "experiments/hakios"
           mesa_src = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mesa-ios/mesa-25.0.7"
           mesa_build = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mesa-ios/build-arm64"
+          ldid_bin = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ldid/ldid"
           ios_sdk = os.environ["IOS_SDK"]
           out = pathlib.Path(os.getcwd()) / "out/hakios-metal-ios"
           obj = out / "obj"
           obj.mkdir(parents=True, exist_ok=True)
-
-          cc = subprocess.check_output(["xcrun", "--find", "clang"], text=True).strip()
-          cxx = subprocess.check_output(["xcrun", "--find", "clang++"], text=True).strip()
 
           ninja_lines = (mesa_build / "build.ninja").read_text(encoding="utf-8", errors="ignore").splitlines()
           mesa_defs = []
@@ -208,6 +215,8 @@ jobs:
               mesa_build / "src/util/blake3/libblake3.a",
               mesa_build / "src/c11/impl/libmesa_util_c11.a",
           ]
+          archives = [a for a in archives if a.exists()]
+          assert (mesa_build / "src/compiler/air/libair.a") in archives
 
           h = hashlib.sha256()
           for p in [hak / "src/compiler.cpp", *sorted((hak / "include/hakios-metal").glob("*.hpp")), *archives]:
@@ -216,7 +225,7 @@ jobs:
 
           common_inc = ["-I" + str(hak / "include"), "-I" + str(hak / "src"), "-I" + str(hak / "plugin")]
           cxx_flags = [
-              cxx, "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
+              "clang++-18", "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk, "-stdlib=libc++",
               "-std=c++17", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
               "-DHAKIOS_METAL_MESA", f'-DHAKIOS_METAL_CACHE_BUILD="{cache_build}"',
               *common_inc, *mesa_defs, *mesa_inc,
@@ -237,7 +246,7 @@ jobs:
           ca_obj = obj / "ca_paths.o"
           print("Compiling plugin/ca_paths.c...", flush=True)
           subprocess.run([
-              cc, "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
+              "clang-18", "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
               "-std=c11", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
               *common_inc, "-c", str(hak / "plugin/ca_paths.c"), "-o", str(ca_obj),
           ], check=True)
@@ -246,19 +255,23 @@ jobs:
           plug_obj = obj / "plugin.o"
           print("Compiling plugin/HakiosMetalCA.m...", flush=True)
           subprocess.run([
-              cc, "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
-              "-O2", "-fno-objc-arc", "-Wall", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
+              "clang-18", "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
+              "-x", "objective-c", "-fobjc-runtime=ios-16.5.0", "-fno-objc-arc",
+              "-O2", "-Wall", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
               "-DHAKIOS_METAL_GPU", '-DHM_IMAGE_ROOT="/redwood"',
               *common_inc, "-c", str(hak / "plugin/HakiosMetalCA.m"), "-o", str(plug_obj),
           ], check=True)
           objs.append(str(plug_obj))
 
           dylib = out / "libhackios001-metal.dylib"
-          print(f"Linking {dylib}...", flush=True)
+          print(f"Linking {dylib} with ld64.lld-18...", flush=True)
           subprocess.run([
-              cxx, "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk,
+              "clang++-18", "-target", "arm64-apple-ios16.5", "-isysroot", ios_sdk, "-stdlib=libc++",
+              "--ld-path=/usr/bin/ld64.lld-18",
               "-dynamiclib", "-install_name", "/redwood/sbin/libhackios001-metal.dylib",
-              "-Wl,-dead_strip",
+              "-Wl,-dead_strip", "-Wl,-no_adhoc_codesign",
+              "-Wl,-platform_version,ios,16.5.0,16.5.0",
+              f"-L{ios_sdk}/usr/lib", f"-F{ios_sdk}/System/Library/Frameworks",
               *objs, *[str(a) for a in archives],
               "-lz", "-lm", "-lc++", "-lobjc",
               "-framework", "Foundation", "-framework", "CoreFoundation",
@@ -266,28 +279,84 @@ jobs:
               "-o", str(dylib),
           ], check=True)
 
+          entitlements = out / "entitlements.plist"
+          entitlements.write_text(
+              '<?xml version="1.0" encoding="UTF-8"?>\n'
+              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+              '<plist version="1.0">\n'
+              '<dict>\n'
+              '\t<key>com.apple.private.security.no-container</key>\n'
+              '\t<true/>\n'
+              '\t<key>com.apple.security.iokit-user-client-class</key>\n'
+              '\t<array>\n'
+              '\t\t<string>AGXDeviceUserClient</string>\n'
+              '\t</array>\n'
+              '\t<key>com.apple.security.ts.opengl-or-metal</key>\n'
+              '\t<true/>\n'
+              '</dict>\n'
+              '</plist>\n',
+              encoding="utf-8",
+          )
           subprocess.run([
-              "codesign", "--force", "--sign", "-", "--timestamp=none", "--pagesize", "4096",
-              "--identifier", "org.nabu.hackios054.global", str(dylib),
+              str(ldid_bin), f"-S{entitlements}", "-Iorg.nabu.hackios054.global", "-Hsha256", str(dylib),
           ], check=True)
-          subprocess.run(["codesign", "--verify", "--strict", str(dylib)], check=True)
 
-          otool_l = subprocess.check_output(["otool", "-L", str(dylib)], text=True)
-          nm_out = subprocess.check_output(["nm", "-gU", str(dylib)], text=True)
+          # Verify Mach-O structure, LC_BUILD_VERSION, exported symbols, and 4KB CodeDirectory
+          raw = dylib.read_bytes()
+          magic, cpu, sub, ft, ncmds, sizeofcmds, flags, _ = struct.unpack_from("<8I", raw, 0)
+          assert magic == 0xfeedfacf and cpu == 0x0100000c and ft == 6, f"Bad Mach-O header: {hex(magic)} {hex(cpu)} {ft}"
+          at = 32
+          found_bv = found_cs = found_id = False
+          deps = []
+          cd_info = {}
+          for _ in range(ncmds):
+              cmd, cmdsize = struct.unpack_from("<2I", raw, at)
+              if cmd == 0xd:
+                  off = struct.unpack_from("<I", raw, at + 8)[0]
+                  id_name = raw[at + off : raw.index(b"\0", at + off)].decode()
+                  assert id_name == "/redwood/sbin/libhackios001-metal.dylib", id_name
+                  found_id = True
+              elif cmd == 0xc:
+                  off = struct.unpack_from("<I", raw, at + 8)[0]
+                  deps.append(raw[at + off : raw.index(b"\0", at + off)].decode())
+              elif cmd == 0x32:
+                  plat, minos, sdk, _ = struct.unpack_from("<4I", raw, at + 8)
+                  assert plat == 2 and minos == 0x00100500, f"Bad build version: plat={plat} minos={hex(minos)}"
+                  found_bv = True
+              elif cmd == 0x1d:
+                  doff, dsize = struct.unpack_from("<2I", raw, at + 8)
+                  sb = raw[doff : doff + dsize]
+                  sb_magic, _, sb_cnt = struct.unpack_from(">3I", sb, 0)
+                  assert sb_magic == 0xfade0cc0
+                  for i in range(sb_cnt):
+                      btype, boff = struct.unpack_from(">2I", sb, 12 + i * 8)
+                      bm, bl = struct.unpack_from(">2I", sb, boff)
+                      if bm == 0xfade0c02:
+                          ver, cflags, _, ident_off, _, _, _, _, hash_type, _, page_log2 = struct.unpack_from(">7I4B", sb, boff + 8)
+                          ident = sb[boff + ident_off : sb.index(b"\0", boff + ident_off)].decode()
+                          cd_info = {"version": hex(ver), "flags": hex(cflags), "hashType": hash_type, "pageSize": 1 << page_log2, "ident": ident}
+                          assert (cflags & 2) != 0 and hash_type == 2 and (1 << page_log2) == 4096 and ident == "org.nabu.hackios054.global", cd_info
+                          found_cs = True
+              at += cmdsize
+          assert found_id and found_bv and found_cs, f"Verification failed: id={found_id} bv={found_bv} cs={found_cs}"
+
+          nm_out = subprocess.check_output(["llvm-nm-18", "-gU", str(dylib)], text=True)
           assert " _hackios001_create_device\n" in nm_out, "Missing _hackios001_create_device"
           assert " _hackios012_all_native\n" in nm_out, "Missing _hackios012_all_native"
-          sha = hashlib.sha256(dylib.read_bytes()).hexdigest()
+
+          sha = hashlib.sha256(raw).hexdigest()
           (out / "SHA256SUMS.txt").write_text(f"{sha}  {dylib.name}\n")
           manifest = {
               "file": dylib.name,
               "install_path": "/redwood/sbin/libhackios001-metal.dylib",
               "identifier": "org.nabu.hackios054.global",
-              "bytes": dylib.stat().st_size,
+              "bytes": len(raw),
               "sha256": sha,
               "cache_build": cache_build,
+              "code_directory": cd_info,
+              "deps": deps,
               "commit": os.environ.get("GITHUB_SHA", ""),
               "run_id": os.environ.get("GITHUB_RUN_ID", ""),
-              "otool_L": otool_l.splitlines(),
           }
           (out / "build-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
           print(json.dumps(manifest, indent=2), flush=True)
