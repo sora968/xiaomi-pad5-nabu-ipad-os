@@ -419,7 +419,7 @@ jobs:
               encoding="utf-8",
           )
           run_checked([
-              str(ldid_bin), "-Iorg.nabu.hackios054.global", "-Hsha256", f"-S{entitlements}", str(dylib),
+              str(ldid_bin), "-Iorg.nabu.hackios054.global", "-Hsha256", "-Cadhoc", f"-S{entitlements}", str(dylib),
           ], "ldid codesign")
 
           raw = dylib.read_bytes()
