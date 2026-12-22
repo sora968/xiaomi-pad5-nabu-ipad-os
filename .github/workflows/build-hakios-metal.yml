@@ -267,7 +267,13 @@ jobs:
       - name: Build, sign, and verify libhackios001-metal.dylib (19 objects + Mesa AIR/IR3)
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, shlex, struct, subprocess, sys
+          import hashlib, json, os, pathlib, shlex, struct, subprocess, sys, traceback
+
+          def _err_hook(t, v, tb):
+              msg = "".join(traceback.format_exception(t, v, tb))[-1200:].replace("\n", " ")
+              print(f"::error::Step 11 Python error: {msg}", flush=True)
+              sys.__excepthook__(t, v, tb)
+          sys.excepthook = _err_hook
 
           hak = pathlib.Path(os.getcwd()) / "experiments/hakios"
           mesa_src = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mesa-ios/mesa-25.0.7"
@@ -413,7 +419,7 @@ jobs:
               encoding="utf-8",
           )
           run_checked([
-              str(ldid_bin), f"-S{entitlements}", "-Iorg.nabu.hackios054.global", "-Hsha256", str(dylib),
+              str(ldid_bin), "-Iorg.nabu.hackios054.global", "-Hsha256", f"-S{entitlements}", str(dylib),
           ], "ldid codesign")
 
           raw = dylib.read_bytes()
@@ -422,6 +428,7 @@ jobs:
           at = 32
           found_bv = found_cs = found_id = False
           deps = []
+          cd_list = []
           cd_info = {}
           for _ in range(ncmds):
               cmd, cmdsize = struct.unpack_from("<2I", raw, at)
@@ -448,11 +455,13 @@ jobs:
                       if bm == 0xfade0c02:
                           ver, cflags, _, ident_off, _, _, _, _, hash_type, _, page_log2 = struct.unpack_from(">7I4B", sb, boff + 8)
                           ident = sb[boff + ident_off : sb.index(b"\0", boff + ident_off)].decode()
-                          cd_info = {"version": hex(ver), "flags": hex(cflags), "hashType": hash_type, "pageSize": 1 << page_log2, "ident": ident}
-                          assert (cflags & 2) != 0 and hash_type == 2 and (1 << page_log2) == 4096 and ident == "org.nabu.hackios054.global", cd_info
-                          found_cs = True
+                          info = {"slot": hex(btype), "version": hex(ver), "flags": hex(cflags), "hashType": hash_type, "pageSize": 1 << page_log2, "ident": ident}
+                          cd_list.append(info)
+                          if (cflags & 2) != 0 and hash_type == 2 and (1 << page_log2) == 4096 and ident == "org.nabu.hackios054.global":
+                              cd_info = info
+                              found_cs = True
               at += cmdsize
-          assert found_id and found_bv and found_cs, f"Verification failed: id={found_id} bv={found_bv} cs={found_cs}"
+          assert found_id and found_bv and found_cs, f"Verification failed: id={found_id} bv={found_bv} cs={found_cs} cds={cd_list}"
 
           nm_out = subprocess.check_output(["llvm-nm-18", "-gU", str(dylib)], text=True)
           assert " _hackios001_create_device\n" in nm_out, "Missing _hackios001_create_device"
