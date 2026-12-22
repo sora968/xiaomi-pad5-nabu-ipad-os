@@ -143,9 +143,9 @@ jobs:
             | sha256sum | awk '{print $1}')
           echo "stamp=$STAMP" >> "$GITHUB_OUTPUT"
 
-      - name: Cache Mesa 25.0.7 arm64 iOS archives
+      - name: Restore Mesa 25.0.7 arm64 iOS archives cache
         id: mesa-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ runner.temp }}/mesa-ios/mesa-25.0.7
@@ -253,6 +253,15 @@ jobs:
           for a in $ARCHIVES; do
             test -s "build-arm64/$a"
           done
+
+      - name: Save Mesa 25.0.7 arm64 iOS archives cache
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/mesa-ios/mesa-25.0.7
+            ${{ runner.temp }}/mesa-ios/build-arm64
+          key: mesa-25.0.7-ubuntu-ios165-arm64-v2-${{ steps.mesa-key.outputs.stamp }}
 
       - name: Build, sign, and verify libhackios001-metal.dylib (19 objects + Mesa AIR/IR3)
         run: |

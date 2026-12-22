@@ -22,7 +22,7 @@ public:
     virtual void releaseSurface(uintptr_t) {}
 };
 
-// hackios001 is CP-only: no A635 shader/register stream is permitted on A640.
+// A640 native transport. Scheduler completion IDs differ from hardware fences.
 class NabuTransport final : public hakios::metal::Transport {
 public:
     explicit NabuTransport(std::unique_ptr<NativeApi> api);
@@ -43,6 +43,8 @@ private:
     NativeAdrenoAbiParams params_{};
     NativeAdrenoAbiDeviceInfo info_{};
     NativeAdrenoAbiSubmitCaps caps_{};
+    NativeAdrenoAbiAsyncCaps async_{};
+    std::mutex submitMutex_; // Admission order; completion waits never hold this.
     std::mutex mutex_;
     std::map<uint64_t,uint64_t> free_;
     std::unordered_map<uint32_t,Buffer> buffers_;
@@ -51,7 +53,7 @@ private:
     bool ready_ = false;
     uint64_t reserve(uint64_t bytes);
     void release(uint64_t iova, uint64_t bytes);
-    int submit(hakios::metal::MsmGemSubmit& request);
+    int submit(hakios::metal::MsmGemSubmit& request, std::unique_lock<std::mutex>& stateLock);
     int wait(uint64_t nativeFence, const hakios::metal::MsmTimespec& deadline);
     int cpStream(const Buffer& command, uint64_t offset, uint64_t bytes,
                  const std::vector<NativeAdrenoAbiSubmitResourceV2>& resources) const;
