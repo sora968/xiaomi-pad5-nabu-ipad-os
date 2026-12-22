@@ -187,7 +187,7 @@ IOReturn NativeAdrenoA6xxPower::ring()
     return write(NativeAdrenoA6xxAopDoorbell, doorbellOffset_, doorbellValue_);
 }
 
-IOReturn NativeAdrenoA6xxPower::buildTables(const NativeAdrenoA6xxOpp &opp)
+IOReturn NativeAdrenoA6xxPower::buildTables(const NativeAdrenoA6xxOpp &opp, bool multiOpp)
 {
     constexpr unsigned ResourceCount = 10;
     static const char *const names[] = {
@@ -381,25 +381,49 @@ IOReturn NativeAdrenoA6xxPower::buildTables(const NativeAdrenoA6xxOpp &opp)
     IOLog("NativeAdrenoA6xx: ARC votes gpu=%08x gmu=%08x gfx=%u mx=%u cx=%u\n",
         gpuVote, gmuVote, tables_.gfxIndex, tables_.mxIndex, tables_.cxIndex);
 
-    /* hfi_dcvstable_cmd: two GPU levels (off, selected OPP) with the unused ACD
-     * threshold field at its kgsl_hfi.c value, then two GMU levels. */
-    tables_.performance[0] = 2;
+    /* hfi_dcvstable_cmd: either two GPU levels (off, selected OPP) or all five
+     * levels (off + 257/499.2/585/675 MHz for runtime GMU HFI DVFS), then two GMU levels. */
+    static constexpr NativeAdrenoA6xxOpp multiLevels[4] = {
+        {257000,  64,  1799000}, // Standby / idle floor: 1.8 GB/s stock DDR
+        {499200, 224,  6215000}, // Light/med 120 Hz UI: 6.2 GB/s stock DDR
+        {585000, 256, 10000000}, // Heavy UI / video: 10 GB/s DDR
+        {675000, 320, 15000000}, // Peak 3D / burst: 15 GB/s DDR
+    };
+
     tables_.performance[1] = 2;
     tables_.performance[3] = 0xffffffff;
-    tables_.performance[5] = gpuVote;
-    tables_.performance[6] = 0xffffffff;
-    tables_.performance[7] = opp.gpuKhz;
+    if (!multiOpp) {
+        tables_.performance[0] = 2;
+        tables_.performance[5] = gpuVote;
+        tables_.performance[6] = 0xffffffff;
+        tables_.performance[7] = opp.gpuKhz;
+    } else {
+        tables_.performance[0] = 5;
+        for (unsigned k = 0; k < 4; ++k) {
+            uint32_t levelVote = 0;
+            if (!arcVote(resources[0], resources[1], multiLevels[k].arcLevel, &levelVote)) {
+                return reject("gpu-multi-arc-level", kIOReturnUnsupported, 0,
+                    resources[0].auxiliaryOffset, little32(resources[0].auxiliary), multiLevels[k].arcLevel);
+            }
+            const uint32_t levelMx = (levelVote >> 8) & 0xff;
+            if (levelMx > tables_.mxIndex) tables_.mxIndex = levelMx;
+            tables_.performance[5 + k * 3] = levelVote;
+            tables_.performance[6 + k * 3] = 0xffffffff;
+            tables_.performance[7 + k * 3] = multiLevels[k].gpuKhz;
+        }
+    }
     tables_.performance[52] = gmuVote;
     tables_.performance[53] = 200000;
 
     /* The unit's CNOC path is GPU -> SH2 -> SN15 -> SN3. Follow KGSL's live BCM
      * width/unit conversion and VCD grouping, instead of assuming CN0 alone
      * or leaving the GPU's DDR vote at the off entry. */
-    tables_.bandwidth[0] = 2; // off and the selected stock OPP bandwidth
+    tables_.bandwidth[0] = multiOpp ? 5u : 2u; // off + selected OPP (or all 4 DVFS OPPs)
     tables_.bandwidth[1] = 3;
     tables_.bandwidth[2] = 3;
     auto bandwidthGroup=[&](unsigned indices[3],const uint32_t busWidths[3],
-        uint32_t kbps,unsigned addressAt,unsigned dataAt,unsigned rowStride,unsigned waitAt) {
+        const uint32_t *kbpsLevels,unsigned activeCount,
+        unsigned addressAt,unsigned dataAt,unsigned rowStride,unsigned waitAt) {
         for(unsigned i=1;i<3;++i) {
             const unsigned selected=indices[i];unsigned j=i;
             while(j && resources[indices[j-1]].auxiliary[6]>resources[selected].auxiliary[6]) {
@@ -412,27 +436,34 @@ IOReturn NativeAdrenoA6xxPower::buildTables(const NativeAdrenoA6xxOpp &opp)
             const Resource &resource=resources[index];
             const bool commit=i==2 || resource.auxiliary[6]!=resources[indices[i+1]].auxiliary[6];
             const uint32_t commitBit=commit?Bit(30):0;
-            uint32_t vote=8; // ACV_APPS = BIT(3), KGSL bcm_update_acv_req.
-            if(index!=5) {
-                const unsigned slot=index==3?0:(index==4?1:(index==6?0:(index==8?1:2)));
-                uint64_t peak=uint64_t(kbps)*1000*little16(resource.auxiliary+4)/busWidths[slot];
-                peak=peak/little32(resource.auxiliary);
-                vote=peak>0x3fff?0x3fff:(peak?uint32_t(peak):1u);
-            }
             tables_.bandwidth[addressAt+i]=resource.address;
             tables_.bandwidth[dataAt+i]=commitBit;
-            tables_.bandwidth[dataAt+rowStride+i]=commitBit|Bit(29)|vote;
             if(commit)tables_.bandwidth[waitAt]|=Bit(i);
-            IOLog("NativeAdrenoA6xx: BCM=%s vcd=%u address=%05x vote=%08x\n",
-                names[index],resource.auxiliary[6],resource.address,commitBit|Bit(29)|vote);
+            for(unsigned lvl=0;lvl<activeCount;++lvl) {
+                uint32_t vote=8; // ACV_APPS = BIT(3), KGSL bcm_update_acv_req.
+                if(index!=5) {
+                    const unsigned slot=index==3?0:(index==4?1:(index==6?0:(index==8?1:2)));
+                    uint64_t peak=uint64_t(kbpsLevels[lvl])*1000*little16(resource.auxiliary+4)/busWidths[slot];
+                    peak=peak/little32(resource.auxiliary);
+                    vote=peak>0x3fff?0x3fff:(peak?uint32_t(peak):1u);
+                }
+                tables_.bandwidth[dataAt+(lvl+1)*rowStride+i]=commitBit|Bit(29)|vote;
+                if(lvl==activeCount-1) {
+                    IOLog("NativeAdrenoA6xx: BCM=%s vcd=%u address=%05x vote=%08x\n",
+                        names[index],resource.auxiliary[6],resource.address,commitBit|Bit(29)|vote);
+                }
+            }
         }
     };
     unsigned ddr[3]={3,4,5},cnoc[3]={6,8,9};
     const uint32_t ddrWidths[3]={16,4,4},cnocWidths[3]={8,8,8};
-    bandwidthGroup(ddr,ddrWidths,opp.ddrKbps,23,31,8,4);
-    bandwidthGroup(cnoc,cnocWidths,100,5,11,6,3);
-    IOLog("NativeAdrenoA6xx: stock OPP gpu-khz=%u raw-arc=%u ddr-kbps=%u gmu-khz=200000\n",
-        opp.gpuKhz, opp.arcLevel, opp.ddrKbps);
+    const uint32_t singleDdr[1]={opp.ddrKbps};
+    const uint32_t multiDdr[4]={multiLevels[0].ddrKbps,multiLevels[1].ddrKbps,multiLevels[2].ddrKbps,multiLevels[3].ddrKbps};
+    const uint32_t cnocKbps[1]={100};
+    bandwidthGroup(ddr,ddrWidths,multiOpp?multiDdr:singleDdr,multiOpp?4u:1u,23,31,8,4);
+    bandwidthGroup(cnoc,cnocWidths,cnocKbps,1u,5,11,6,3);
+    IOLog("NativeAdrenoA6xx: %s OPP gpu-khz=%u raw-arc=%u ddr-kbps=%u gmu-khz=200000 levels=%u\n",
+        multiOpp ? "multi" : "stock", opp.gpuKhz, opp.arcLevel, opp.ddrKbps, tables_.performance[0]);
 
     return kIOReturnSuccess;
 }
@@ -789,6 +820,18 @@ IOReturn NativeAdrenoA6xxPower::setSource(uint32_t command, uint32_t configurati
 IOReturn NativeAdrenoA6xxPower::enableCx(const NativeAdrenoA6xxIo &io,
     uint32_t doorbellOffset, uint32_t doorbellValue, uint32_t gpuKhz)
 {
+    return enableCxInternal(io, doorbellOffset, doorbellValue, gpuKhz, false);
+}
+
+IOReturn NativeAdrenoA6xxPower::enableCxMultiOpp(const NativeAdrenoA6xxIo &io,
+    uint32_t doorbellOffset, uint32_t doorbellValue, uint32_t initialGpuKhz)
+{
+    return enableCxInternal(io, doorbellOffset, doorbellValue, initialGpuKhz, true);
+}
+
+IOReturn NativeAdrenoA6xxPower::enableCxInternal(const NativeAdrenoA6xxIo &io,
+    uint32_t doorbellOffset, uint32_t doorbellValue, uint32_t gpuKhz, bool multiOpp)
+{
     NativeAdrenoA6xxOpp opp{};
     if (cxReady_ || !io.read32 || !io.write32 || !io.delayUs || (doorbellOffset & 3) ||
         !doorbellValue || !nativeAdrenoA640Opp(gpuKhz, &opp)) {
@@ -799,7 +842,7 @@ IOReturn NativeAdrenoA6xxPower::enableCx(const NativeAdrenoA6xxIo &io,
     doorbellValue_ = doorbellValue;
     report_ = {};
     report_.phase = CommandDatabase;
-    IOReturn result = buildTables(opp);
+    IOReturn result = buildTables(opp, multiOpp);
     if (result) {
         return result;
     }

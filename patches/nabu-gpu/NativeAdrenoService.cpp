@@ -4,6 +4,17 @@
  * and persisted phase checkpoints. Publication is the board's choice. */
 #include "NativeAdrenoA6xxService.h"
 #include "NativeAdrenoA6xxGmu.h"
+#include "NabuGpuPowerPolicy.h"
+
+extern "C" void native_adreno_gmu_request_opp(uint32_t gpuIndex1Based, bool gxKeepAlive);
+extern "C" bool native_adreno_gmu_is_gx_awake(void);
+extern "C" void native_adreno_gmu_submit_enter(void);
+extern "C" void native_adreno_gmu_submit_leave(void);
+static volatile uint32_t gNabuGpuDisplayOn = 1;
+extern "C" void nabu_gpu_set_display_power(bool on)
+{
+    __atomic_store_n(&gNabuGpuDisplayOn, on ? 1u : 0u, __ATOMIC_RELEASE);
+}
 #include "NativeAdrenoA6xxHwInit.h"
 #include "NativeAdrenoA6xxZap.h"
 #include "NativeAdrenoA6xxSmmu.h"
@@ -361,6 +372,10 @@ class A640State final {
 #endif
     uint32_t watchedFence_=0;
     uint64_t watchedSince_=0;
+    uint64_t dvfsLastUs_=0;
+    uint32_t dvfsLastCompleted_=0;
+    NabuGpuPowerState gpuPowerState_{};
+    bool gpuDvfsEnabled_=false;
 #endif
     NativeAdrenoIrq irq_;
     ArmSmmu4KMmio smmuMmio_{};
@@ -485,6 +500,23 @@ int A640State::writeWptr(void *cookie,uint32_t value)
     auto *self=static_cast<A640State *>(cookie);
     if(self->cpTrace_) {
         IOLog("NativeAdrenoCp: WPTR publication begin value=%x\n",value);
+    }
+
+    /* Guarantee GX is awake before touching CP_RB_WPTR MMIO: Dekker-paired with
+     * NativeAdrenoA6xxGmu::poll() so GX cannot collapse mid-submission. */
+    struct SubmitGxGuard {
+        SubmitGxGuard() { native_adreno_gmu_submit_enter(); }
+        ~SubmitGxGuard() { native_adreno_gmu_submit_leave(); }
+    } gxGuard;
+    if(!native_adreno_gmu_is_gx_awake()) {
+        native_adreno_gmu_request_opp(2u,true);
+        for(unsigned waitMs=0;waitMs<120 && !native_adreno_gmu_is_gx_awake();++waitMs) {
+            IOSleep(1);
+        }
+        if(!native_adreno_gmu_is_gx_awake()) {
+            IOLog("NativeAdrenoCp: GX wake timed out before WPTR=%x\n",value);
+            return 1;
+        }
     }
 
     for(unsigned attempt=0;attempt<200;++attempt) {
@@ -1261,7 +1293,16 @@ IOReturn A640State::start()
     const NativeAdrenoA6xxIo io{this,read,write,delay};
     uint32_t gpuKhz=675000;
     PE_parse_boot_argn("nabu-gpu-khz",&gpuKhz,sizeof(gpuKhz));
-    status=power_.enableCx(io,resources_.aopDoorbellOffset,resources_.aopDoorbellValue,gpuKhz);
+    uint32_t gpuDvfs=1;
+    PE_parse_boot_argn("nabu-gpu-dvfs",&gpuDvfs,sizeof(gpuDvfs));
+#if NABU_GPU_CLIENT
+    gpuDvfsEnabled_=(gpuDvfs!=0);
+    gpuPowerState_.level=(gpuKhz<=257000)?NABU_GPU_OPP_IDLE:(gpuKhz<=499200)?NABU_GPU_OPP_MED:(gpuKhz<=585000)?NABU_GPU_OPP_HIGH:NABU_GPU_OPP_MAX;
+    gpuPowerState_.gxKeepAlive=true;
+#endif
+    status=(gpuDvfs!=0)
+        ? power_.enableCxMultiOpp(io,resources_.aopDoorbellOffset,resources_.aopDoorbellValue,gpuKhz)
+        : power_.enableCx(io,resources_.aopDoorbellOffset,resources_.aopDoorbellValue,gpuKhz);
     if(status) {
         return fail(status);
     }
@@ -1383,6 +1424,32 @@ void A640State::poll()
     if(completed!=watchedFence_ || submitted==completed) {
         watchedFence_=completed;
         watchedSince_=current;
+    }
+    if(gpuDvfsEnabled_) {
+        const uint32_t inFlight=submitted>=completed?(submitted-completed):0;
+        const uint32_t completedDelta=completed-dvfsLastCompleted_;
+        const uint64_t dtUs=(dvfsLastUs_ && current>dvfsLastUs_)?(current-dvfsLastUs_):0;
+        uint32_t busyPct=0;
+        uint32_t estFrameUs=0;
+        if(inFlight>0) {
+            busyPct=inFlight>=3?90u:(inFlight==2?65u:40u);
+            estFrameUs=uint32_t(current>watchedSince_?(current-watchedSince_):0);
+        } else if(completedDelta>0 && dtUs>0) {
+            busyPct=completedDelta>=2?55u:30u;
+            estFrameUs=uint32_t(dtUs/completedDelta);
+        }
+        dvfsLastUs_=current;
+        dvfsLastCompleted_=completed;
+        NabuGpuPowerSample sample{
+            busyPct,
+            estFrameUs,
+            inFlight,
+            __atomic_load_n(&gNabuGpuDisplayOn,__ATOMIC_ACQUIRE)==0,
+            0
+        };
+        if(nabu_gpu_power_step(&gpuPowerState_,sample)) {
+            native_adreno_gmu_request_opp(uint32_t(gpuPowerState_.level)+1u,gpuPowerState_.gxKeepAlive);
+        }
     }
     const bool timeout=submitted!=completed && current-watchedSince_>500000;
     if(status || progress || timeout) {
@@ -1514,7 +1581,9 @@ void hardwareWorker(void *,wait_result_t)
     }
 #if NABU_GPU_CLIENT
     for(;;) {
-        IOSleep(10);
+        const bool standby=(__atomic_load_n(&gNabuGpuDisplayOn,__ATOMIC_ACQUIRE)==0) &&
+            !native_adreno_gmu_is_gx_awake();
+        IOSleep(standby?50:10);
         state->poll();
     }
 #else

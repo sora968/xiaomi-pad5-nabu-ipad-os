@@ -28,6 +28,9 @@ def main():
   ('geometry-control',ROOT/'scripts/tests/geometry_control.cpp',[NATIVE/'experiments/geometry']),
   ('kernel-backing-cache',ROOT/'patches/nabu-gpu/tests/kernel_backing_cache_test.cpp',[ROOT/'patches/nabu-gpu']),
   ('gpu-power-policy',ROOT/'patches/nabu-gpu/tests/gpu_power_policy_test.cpp',[ROOT/'patches/nabu-gpu']),
+  ('scheduler-priority',ROOT/'patches/nabu-gpu/tests/scheduler_priority_test.cpp',[]),
+  ('dpu-vblank-sleep',ROOT/'patches/nabu-display/tests/dpu_vblank_sleep_test.cpp',[ROOT/'patches/nabu-display']),
+  ('adreno-lrz-policy',NATIVE/'tests/lrz_test.cpp',[NATIVE/'include']),
   ('cpu-freq-policy',ROOT/'patches/nabu-power/NabuCpuFreqTest.cpp',[ROOT/'patches/nabu-power'])]:
   exe=out/(name+('.exe' if os.name=='nt' else ''))
   run(name+'-compile',[compiler,*flags,*['-I'+str(p) for p in includes],str(source),'-o',str(exe)])

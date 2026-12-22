@@ -1309,7 +1309,7 @@ namespace {
 bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings,
                 const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram, uint64_t table, uint8_t* tableCpu, std::string* why,
                 const Options& oIn, bool whole, const GmemPlan* gmem = nullptr, bool afterFetch = false, pm4::Stream* statics = nullptr,
-                bool staticsCached = false) {
+                bool staticsCached = false, const LrzPassState* lrzState = nullptr, const LrzDrawResult* lrzDraw = nullptr) {
     // (the state the program and pass alone decide: into STATICS when given, not at all when it is a group already --
     // encodeInPass)
     Options o = oIn;
@@ -1803,12 +1803,21 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
         reg(sRenderCntl, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
     }
-    // 8. LRZ off (tu_lrz.cc:936-944 via a zero state; r3d :1622-1623; fd6 build_lrz with no zsbuf, fd6_emit.cc:262-270)
-    // and fd6's zeroed LRZ buffer registers (emit_lrz, fd6_gmem.cc:250-260): BASE (2), PITCH, FAST_CLEAR_BUFFER_BASE (2)
+    // 8. LRZ state: active hardware LRZ when a cleared depth pass established a valid LRZ buffer,
+    // otherwise LRZ off (tu_lrz.cc:936-944 via a zero state; fd6 emit_lrz, fd6_gmem.cc:250-260).
     if (o.lrzOff) {
-        reg(sLrz, REG_A6XX_GRAS_LRZ_CNTL, 0);
-        reg(sLrz, REG_A6XX_RB_LRZ_CNTL, 0);
-        regs(sLrz, REG_A6XX_GRAS_LRZ_BUFFER_BASE, {0, 0, 0, 0, 0});
+        if (lrzState != nullptr && lrzDraw != nullptr && lrzDraw->enabled) {
+            reg(sLrz, REG_A6XX_GRAS_LRZ_CNTL, lrzDraw->grasLrzCntl);
+            reg(sLrz, REG_A6XX_RB_LRZ_CNTL, lrzDraw->rbLrzCntl);
+            regs(sLrz, REG_A6XX_GRAS_LRZ_BUFFER_BASE,
+                 {uint32_t(lrzState->bufferBase), uint32_t(lrzState->bufferBase >> 32),
+                  lrzBufferPitchWord(lrzState->bufferPitch, lrzState->bufferArrayPitch),
+                  uint32_t(lrzState->fastClearBase), uint32_t(lrzState->fastClearBase >> 32)});
+        } else {
+            reg(sLrz, REG_A6XX_GRAS_LRZ_CNTL, 0);
+            reg(sLrz, REG_A6XX_RB_LRZ_CNTL, 0);
+            regs(sLrz, REG_A6XX_GRAS_LRZ_BUFFER_BASE, {0, 0, 0, 0, 0});
+        }
     }
     // 9. program config (tu6_emit_program_config, tu_pipeline.cc:1272-1300; fd6 setup_config_stateobj, fd6_program.cc:
     // 400-458): HLSQ_INVALIDATE_CMD for the five graphics stages and the 3D IBOs, then SP_xS_CONFIG / HLSQ_xS_CNTL per
@@ -2150,7 +2159,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         // and the Z mode (tu6_build_depth_plane_z_mode, tu_cmd_buffer.cc:5538-5583: LATE_Z with the test off or a kill
         // that writes depth, EARLY_Z otherwise); with no depth attachment r3d's zeros and EARLY_Z, as measured
         const bool stencilWrites = st.enabled && (st.front.writeMask != 0 || st.back.writeMask != 0);
+        const bool lrzEarlyKill = lrzDraw != nullptr && lrzDraw->enabled && fs.hasKill && (draw.depth.write || stencilWrites) && fs.depthRegid == kRegidNone;
         const a6xx_ztest_mode zmode = pass.depth == nullptr ? A6XX_EARLY_Z
+                                      : lrzEarlyKill ? A6XX_EARLY_LRZ_LATE_Z
                                       : (!depthTest && !st.enabled) || (fs.hasKill && (draw.depth.write || stencilWrites)) || fs.depthRegid != kRegidNone
                                           ? A6XX_LATE_Z
                                           : A6XX_EARLY_Z;
@@ -2261,12 +2272,13 @@ bool encode(pm4::Stream& stream, const Program& program, const RenderPass& pass,
 
 bool encodeInPass(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw, const Bindings& vsBindings,
                   const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram, uint64_t table, uint8_t* tableCpu, std::string* why,
-                  const Options& o, const GmemPlan* gmem, bool afterFetch, pm4::Stream* statics, bool staticsCached) {
+                  const Options& o, const GmemPlan* gmem, bool afterFetch, pm4::Stream* statics, bool staticsCached,
+                  const LrzPassState* lrzState, const LrzDrawResult* lrzDraw) {
     return encodeDraw(stream, program, pass, draw, vsBindings, fsBindings, vsProgram, fsProgram, table, tableCpu, why, o, false, gmem, afterFetch,
-                      statics, staticsCached);
+                      statics, staticsCached, lrzState, lrzDraw);
 }
 
-static bool encodeBegin015(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears, size_t* clearStart) {
+static bool encodeBegin015(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears, size_t* clearStart, const LrzPassState* lrzState = nullptr) {
     if (!checkTarget(pass, why)) {
         return false;
     }
@@ -2275,14 +2287,35 @@ static bool encodeBegin015(pm4::Stream& stream, const RenderPass& pass, uint64_t
         return false;
     }
     tableStart(tableCpu);
-    passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
+    if (!o.batchStart && !o.ccuCntl && o.passBegin) {
+        // Subsequent render pass within the same CommandBuffer: 3D static state and
+        // sysmem CCU config are already live; only refresh texture cache, disable
+        // draw-state groups, and point border colors to this pass's table.
+        event(stream, CACHE_INVALIDATE);
+        uint32_t off[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
+        stream.packet(CP_SET_DRAW_STATE, off, 3);
+        reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
+        reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
+    }
+    Options startOpts = o;
+    if (lrzState != nullptr && lrzState->valid) {
+        startOpts.binControlLrzFeedback = true;
+    }
+    passStart(stream, windowOf(pass).first, windowOf(pass).second, table, startOpts);
     if(clearStart)*clearStart=stream.size();
     clearAll(stream, pass, clears, table, skipClears);
     zsClears(stream, pass, table, skipClears);
+    if (lrzState != nullptr && lrzState->valid) {
+        regs(stream, REG_A6XX_GRAS_LRZ_BUFFER_BASE,
+             {uint32_t(lrzState->bufferBase), uint32_t(lrzState->bufferBase >> 32),
+              lrzBufferPitchWord(lrzState->bufferPitch, lrzState->bufferArrayPitch),
+              uint32_t(lrzState->fastClearBase), uint32_t(lrzState->fastClearBase >> 32)});
+        event(stream, LRZ_CLEAR);
+    }
     return true;
 }
 
-bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears) {return encodeBegin015(stream,pass,table,tableCpu,why,o,skipClears,nullptr);}
+bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why, const Options& o, uint32_t skipClears, const LrzPassState* lrzState) {return encodeBegin015(stream,pass,table,tableCpu,why,o,skipClears,nullptr,lrzState);}
 
 void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& o) { passTail(stream, table, o, pass.depth != nullptr); }
 
@@ -2905,6 +2938,16 @@ bool encodeClear(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
         return false;
     }
     tableStart(tableCpu);
+    if (!o.batchStart && !o.ccuCntl && o.passBegin) {
+        // Subsequent render pass within the same CommandBuffer: 3D static state and
+        // sysmem CCU config are already live; only refresh texture cache, disable
+        // draw-state groups, and point border colors to this pass's table.
+        event(stream, CACHE_INVALIDATE);
+        uint32_t off[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
+        stream.packet(CP_SET_DRAW_STATE, off, 3);
+        reg64(stream, REG_A6XX_SP_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
+        reg64(stream, REG_A6XX_SP_PS_TP_BORDER_COLOR_BASE_ADDR, table + kTableBorderColorAt);
+    }
     passStart(stream, windowOf(pass).first, windowOf(pass).second, table, o);
     clearAll(stream, pass, clears, table);
     zsClears(stream, pass, table);
@@ -3812,9 +3855,25 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
     pm4::Stream& bodySys = drawBodySys_;
     body.clear();
     bodySys.clear();
+    render::LrzPassState lrzInit{};
     if (!joins) {
         if (!tablePiece053(&passTable, &why)) {
             return fail(std::string("no memory for the pass's table: ") + why);
+        }
+        if (options.lrz && options.lrzOff && render::lrzRuntimeEnabled() &&
+            pass.depth != nullptr && pass.depthLoad == LoadAction::kClear &&
+            pass.depthLevel == 0 && pass.depthSlice == 0 &&
+            (pass.clearDepth == 0.0 || pass.clearDepth == 1.0)) {
+            render::LrzLayout lrzLayout{};
+            std::string lrzWhy;
+            std::shared_ptr<Buffer> lrzBuf = pass.depth->ensureLrzBuffer(queue_.gpu(), &lrzLayout, &lrzWhy);
+            if (lrzBuf != nullptr) {
+                lrzInit = render::beginLrzPass(lrzLayout, lrzBuf->gpuAddress(), true, pass.clearDepth);
+                if (lrzInit.valid) {
+                    use(*lrzBuf, true);
+                    keep(lrzBuf);
+                }
+            }
         }
         if (gmem) {
             for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
@@ -3827,11 +3886,39 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
             if (pass.depth != nullptr && pass.depthLoad == LoadAction::kClear) gmemClears_ |= 1u << render::kGmemClearDepthBit;
             if (pass.stencil != nullptr && pass.stencilLoad == LoadAction::kClear) gmemClears_ |= 1u << render::kGmemClearStencilBit;
         }
-        if (!render::encodeBegin015(head, pass, passTable.gpuAddress(), passTable.contents(), &why, options, gmemClears_,track015?&tail015:nullptr) ||
-            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, options))) {
+        render::Options beginOpts = options;
+        if (batchInitialized_ && options.batchStart && options.ccuCntl && options.passBegin) {
+            beginOpts.batchStart = false;
+            beginOpts.ccuCntl = false;
+        }
+        const render::LrzPassState* lrzPtr = lrzInit.valid ? &lrzInit : nullptr;
+        if (!render::encodeBegin015(head, pass, passTable.gpuAddress(), passTable.contents(), &why, beginOpts, gmemClears_, track015 ? &tail015 : nullptr, lrzPtr) ||
+            (dual && !render::encodeBegin(headSys, pass, passTable.gpuAddress(), passTable.contents(), &why, beginOpts, 0, lrzPtr))) {
             gmemClears_ = 0;
             return refuseWork(why);
         }
+        if (options.batchStart && options.ccuCntl) {
+            batchInitialized_ = true;
+        }
+    }
+    const bool lrzActive = joins ? open_->lrzActive : lrzInit.valid;
+    render::LrzPassState lrzNext = joins ? open_->lrz : lrzInit;
+    render::LrzDrawResult lrzRes{};
+    if (lrzActive) {
+        render::LrzDrawInput lrzIn{};
+        lrzIn.hasDepth = pass.depth != nullptr;
+        lrzIn.depthTest = d.depth.compare != 7 || d.depth.write;
+        lrzIn.depthWrite = d.depth.write;
+        lrzIn.depthCompare = d.depth.compare;
+        lrzIn.fsHasKill = program.fs.hasKill != 0;
+        lrzIn.fsWritesDepth = program.fs.depthRegid != a6xx::kRegidNone;
+        lrzIn.fsWritesSampleMask = program.fs.writesSmask != 0;
+        lrzIn.fsReadsFb = program.fs.fbRead != 0;
+        lrzIn.stencilEnabled = d.stencil.enabled;
+        lrzIn.stencilWrites = d.stencil.enabled && (d.stencil.front.writeMask != 0 || d.stencil.back.writeMask != 0);
+        lrzIn.hasVisibilityQuery = d.visibility != nullptr && d.visibilityMode != 0;
+        lrzIn.fsHasSideEffects = (program.ssboWrites & 2u) != 0 && program.fs.k.numSsbos != 0;
+        lrzRes = render::evaluateLrzDraw(lrzNext, lrzIn);
     }
     render::Options encodeOptions = options;
     encodeOptions.staticsExcludeLo = uint8_t(staticsExclude_);
@@ -3846,7 +3933,7 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
     std::vector<uint8_t> staticKey = std::move(keySpare);
     staticKey.clear();
     if (options.dedupRegs) {
-        staticKey.reserve(2 * sizeof(void*) + 3 * sizeof(uint32_t) + sizeof program.blend + sizeof program.moreBlend + sizeof encodeOptions);
+        staticKey.reserve(2 * sizeof(void*) + 5 * sizeof(uint32_t) + sizeof program.blend + sizeof program.moreBlend + sizeof encodeOptions);
         const void* ptrs[2] = {program.vs.k.words, program.fs.k.words};
         const uint32_t sizes[3] = {program.vs.k.numWords, program.fs.k.numWords, program.samples};
         auto add = [&](const void* p, size_t n) { staticKey.insert(staticKey.end(), static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n); };
@@ -3855,6 +3942,10 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
         add(&program.blend, sizeof program.blend);
         add(program.moreBlend, sizeof program.moreBlend);
         add(&encodeOptions, sizeof encodeOptions);
+        if (lrzActive) {
+            const uint32_t lrzKey[2] = {lrzRes.grasLrzCntl, lrzRes.rbLrzCntl};
+            add(lrzKey, sizeof lrzKey);
+        }
     }
     /*
      * In a pass whose draws' state goes into draw-state groups, that state as a group of its own (appendGrouped's statics):
@@ -3925,7 +4016,8 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
         drawstats::staticChecked.fetch_add(1, std::memory_order_relaxed);
         const std::vector<uint32_t>& was = open_->statics[size_t(staticFound)].copy;
         if (render::encodeInPass(vBody, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &vWhy, encodeOptions,
-                                 gmem ? &plan : nullptr, afterFetch, &vStatic, false) &&
+                                 gmem ? &plan : nullptr, afterFetch, &vStatic, false,
+                                 lrzActive ? &lrzNext : nullptr, lrzActive ? &lrzRes : nullptr) &&
             vStatic.words() != was) {
             drawstats::staticMismatch.fetch_add(1, std::memory_order_relaxed);
             std::lock_guard<std::mutex> l(drawstats::staticMismatchLock);
@@ -3959,7 +4051,8 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
         }
     }
     if (!render::encodeInPass(body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &why, encodeOptions,
-                              gmem ? &plan : nullptr, afterFetch, staticsOk && staticFound < 0 ? &staticWords : nullptr, staticFound >= 0)) {
+                              gmem ? &plan : nullptr, afterFetch, staticsOk && staticFound < 0 ? &staticWords : nullptr, staticFound >= 0,
+                              lrzActive ? &lrzNext : nullptr, lrzActive ? &lrzRes : nullptr)) {
         gmemClears_ = 0;
         return refuseWork(why);
     }
@@ -3976,7 +4069,8 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
         sysOptions.fbReadOrderAll = false;
         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
         if (!render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
-                                  sysOptions, nullptr, joins && open_->lastFetched)) {
+                                  sysOptions, nullptr, joins && open_->lastFetched, nullptr, false,
+                                  lrzActive ? &lrzNext : nullptr, lrzActive ? &lrzRes : nullptr)) {
             gmemClears_ = 0;
             return refuseWork(why);
         }
@@ -4036,8 +4130,12 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
         // inline words' differences -- 11.90 ms a frame with groups against 11.51 inline, where the window server's
         // passes took 8.87 against 10.07 (mapsab5, metal_gmem_cycle, 26.11))
         open_->grouped = gmem && plan.tiles() >= kGroupedFromTiles && plan.samples <= 1 && !(gmemOff_ & kGmemInlineState) && options.dedupRegs;
+        open_->lrzActive = lrzActive;
         useAttachments(pass);
         counts_.passes++;
+    }
+    if (open_->lrzActive) {
+        open_->lrz = lrzNext;
     }
     if (open_->gmem) {
         uint32_t a[4];
@@ -4267,6 +4365,7 @@ bool CommandBuffer::append(CommandBuffer& other) {
     }
     closePass();         // each pass ends in its own stream: nothing of this one's continues into the other's
     other.closePass();
+    batchInitialized_ = false;
     appendStream(stream_, other.stream_);
     other.stream_ = pm4::Stream{};
     uses_.insert(uses_.end(), other.uses_.begin(), other.uses_.end());
@@ -4382,6 +4481,7 @@ void CommandBuffer::closePass() {
         }
         pm4::Stream tiles;
         render::Options tileOptions = open_->options;
+        if (open_->lrzActive) tileOptions.binControlLrzFeedback = true;
         if (gmemOff_ & kGmemUncondLoadStore) tileOptions.gmemCondLoadStore = false;
         if (gmemOff_ & kGmemUncondDraws) tileOptions.gmemCondDraws = false;
         tileOptions.gmemGrouped = open_->grouped;

@@ -22,11 +22,13 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/command.hpp"
 #include "hakios-metal/kernel.hpp"
+#include "hakios-metal/lrz.hpp"
 
 namespace hakios::metal {
 
@@ -398,7 +400,12 @@ public:
     const Texture* staging() const { return staging_.get(); }
     bool takeStale() const { return stale_.exchange(false); }   // true once a draw is to copy the rows in
     void markStale() const { stale_ = true; }
+    // Lazy-allocated Adreno 640 LRZ + fast-clear buffer for single-level tiled depth textures.
+    std::shared_ptr<Buffer> ensureLrzBuffer(Gpu& gpu, render::LrzLayout* outLayout, std::string* why) const;
 private:
+    mutable std::mutex lrzLock_;
+    mutable std::shared_ptr<Buffer> lrzBuffer_;
+    mutable render::LrzLayout lrzLayout_{};
     uint64_t ubwcOffset_ = 0;
     uint32_t ubwcPitch_ = 0, ubwcLayerSize_ = 0, ubwcLogW_ = 0, ubwcLogH_ = 0;
     void takeUbwc(const Texture& p) {   // a view's or a swizzled view's: the parent's compressed layout, flag buffer and all

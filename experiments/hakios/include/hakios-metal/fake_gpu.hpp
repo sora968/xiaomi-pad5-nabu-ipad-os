@@ -134,6 +134,7 @@ public:
         uint64_t vsTexConst = 0;                          // SP_VS_TEX_CONST
         uint32_t prefetchCount = 0, prefetchCmd[4] = {};  // SP_FS_PREFETCH_CNTL.COUNT, SP_FS_PREFETCH_CMD[i]
         uint32_t depthCntl = 0;                           // RB_DEPTH_CNTL
+        uint32_t grasLrzCntl = 0, rbLrzCntl = 0;          // GRAS_LRZ_CNTL / RB_LRZ_CNTL
         uint32_t vsUbos = 0, fsUbos = 0;                  // the UBO descriptors each stage loaded
         uint32_t gfxIbos = 0;                             // SP_IBO_COUNT: the 3D IBO table's size
         uint64_t depthBase = 0;                           // RB_DEPTH_BUFFER_BASE when a depth buffer is bound
@@ -176,6 +177,7 @@ public:
         uint32_t condSkipped = 0;   // CP_COND_REG_EXEC bodies left out, their predicate false (a tile's conditional load or store)
         uint32_t groupsSet = 0, groupsRun = 0;   // draw-state groups set (CP_SET_DRAW_STATE), and run before a draw
         uint32_t skippedDraws = 0;   // draws of tiles left out (setSkipInTiles)
+        uint32_t lrzClears = 0, lrzDraws = 0;   // hardware LRZ_CLEAR events and LRZ-enabled draws
         uint64_t storedPixels = 0;  // pixels the stores wrote: the whole target once, granule padding included, when the tiles tile it
     };
 

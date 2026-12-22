@@ -7,6 +7,8 @@
 
 extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern "C" __attribute__((weak)) void nabu_cpufreq_set_display_power(bool) {}
+extern "C" __attribute__((weak)) void nabu_gpu_set_display_power(bool) {}
+extern "C" __attribute__((weak)) void nabu_dpu_power_changed(bool) {}
 
 namespace {
 IOLock *control_lock;
@@ -60,7 +62,11 @@ extern "C" IOReturn nabu_backlight_set_power(bool on) {
     IOLog("NABU BACKLIGHT: request=%s BL_EN=%#x->%#x result=%s bus-error=%u\n",
         on ? "on" : "off", before, after, ok ? "verified" : "failed", unsigned(bus.error()));
     IOLockUnlock(control_lock);
-    if (ok) nabu_cpufreq_set_display_power(on);
+    if (ok) {
+        nabu_cpufreq_set_display_power(on);
+        nabu_gpu_set_display_power(on);
+        nabu_dpu_power_changed(on);
+    }
     return ok ? kIOReturnSuccess : kIOReturnIOError;
 }
 

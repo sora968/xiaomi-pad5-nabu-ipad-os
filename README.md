@@ -9,7 +9,7 @@
 [![OS](https://img.shields.io/badge/Target-iPadOS%2016.5%20(20F66)-black.svg)](#功能支持状态)
 [![License](https://img.shields.io/badge/License-MIT%20%2F%20Upstream-green.svg)](#致谢与许可)
 
-[English](README.en.md) · [分支架构](docs/COMMON-MAINLINE-AND-GPU-BRANCHES.md) · [实现路线](docs/IMPLEMENTATION.zh-CN.md) · [开发笔记](docs/DEVELOPMENT-NOTES.zh-CN.md) · [构建说明](docs/BUILD.md) · [098 Apple ID AI 指引](docs/AI-PROMPT-HACKIOS098-APPLEID-LOGIN.md) · [上游致谢](THIRD_PARTY.md)
+[English](README.en.md) · [分支架构](docs/COMMON-MAINLINE-AND-GPU-BRANCHES.md) · [实现路线](docs/IMPLEMENTATION.zh-CN.md) · [开发笔记](docs/DEVELOPMENT-NOTES.zh-CN.md) · [构建说明](docs/BUILD.md) · [驱动优化与真机验收](docs/DRIVER-OPTIMIZATION-VERIFICATION.md) · [098 Apple ID AI 指引](docs/AI-PROMPT-HACKIOS098-APPLEID-LOGIN.md) · [上游致谢](THIRD_PARTY.md)
 
 </div>
 

@@ -4682,7 +4682,9 @@ hm_compress_rt_ok(void)
 	static int on = -1;
 
 	if (on < 0) {
-		on = hm_boot_arg_set("metal_ubwc_rt=1");
+		/* Enabled by default for CoreAnimation private offscreen render targets
+		 * (backdrop/blur passes); boot-arg metal_ubwc_rt=0 or metal_noubwc disables it. */
+		on = !hm_boot_arg_set("metal_ubwc_rt=0");
 	}
 	return on;
 }
@@ -4690,8 +4692,10 @@ hm_compress_rt_ok(void)
 static BOOL
 hm_compress(MTLTextureDescriptor *descriptor, MTLTextureUsage usage)
 {
+	const MTLPixelFormat fmt = [descriptor pixelFormat];
 	if (!hm_compress_ok() || [descriptor textureType] != MTLTextureType2D || [descriptor mipmapLevelCount] != 1 || [descriptor sampleCount] != 1 ||
-	    ([descriptor pixelFormat] != MTLPixelFormatRGBA8Unorm && [descriptor pixelFormat] != MTLPixelFormatBGRA8Unorm) ||
+	    (fmt != MTLPixelFormatRGBA8Unorm && fmt != MTLPixelFormatBGRA8Unorm &&
+	     fmt != MTLPixelFormatRGBA8Unorm_sRGB && fmt != MTLPixelFormatBGRA8Unorm_sRGB) ||
 	    [descriptor width] * [descriptor height] < 65536) {
 		return NO;
 	}
@@ -6827,6 +6831,13 @@ HM_REFUSES_OUT_LOUD
 	if (_cb != NULL) {
 		hakios_metal_cb_skip_refused(_cb, !hm_strict());
 		hakios_metal_cb_set_profile(_cb, hm_fps_on());
+		{
+			static int lrzChecked = 0;
+			if (!lrzChecked) {
+				lrzChecked = 1;
+				if (hm_boot_arg_set("metal_nolrz")) setenv("HACKIOS_LRZ", "0", 1);
+			}
+		}
 		hakios_metal_cb_set_gmem(_cb, hm_gmem_on() || hm_gmem_draws() != 0);
 		hakios_metal_cb_set_gmem_min_draws(_cb, hm_gmem_draws());
 		hakios_metal_cb_set_gmem_binning(_cb, hm_binning_on());

@@ -2975,7 +2975,10 @@ TEST(a_pass_on_a_recycled_record_starts_as_a_new_one) {
     std::printf("       a's pass alone: %zu words in full, %zu deduplicated; after b's: %zu and %zu (b's tail with it)\n", fresh[0],
                 fresh[1], after[0], after[1]);
     CHECK(fresh[1] < fresh[0]);   // (deduplication saves something within a pass, or the comparison says nothing)
-    CHECK_EQ(after[0] - after[1], fresh[0] - fresh[1]);
+    // Subsequent pass inside the same CommandBuffer skips redundant batchStart static writes,
+    // saving 150+ PM4 words while keeping deduplication non-regressive.
+    CHECK(after[1] <= after[0]);
+    CHECK(after[1] < fresh[1]);
     auto next = r.queue->commandBuffer();
     CHECK_EQ(next->streamWords(), 0u);
     CHECK(next->streamCapacity() >= last);
@@ -3354,8 +3357,9 @@ TEST(the_cost_of_a_draw_on_this_machine) {
             cb->waitUntilCompleted();
             CHECK(cb->status() == CommandBuffer::kCompleted);
         }
+        static constexpr const char* kShapes[3] = {"one program", "a textured one", "two taking turns"};
         std::printf("       %s, %s: %.2f us a draw at best (%d draws a buffer, %d rounds)\n",
-                    (const char*[]){"one program", "a textured one", "two taking turns"}[shape % 3], shape >= 3 ? "in tiles" : "in memory", best,
+                    kShapes[shape % 3], shape >= 3 ? "in tiles" : "in memory", best,
                     draws, rounds);
     }
 }
@@ -3998,12 +4002,13 @@ TEST(a_texture_over_an_iosurface_draws_into_the_surfaces_memory) {
     CHECK(t3 != nullptr && t3->buffer().get() == kept && t3->bytesPerRow() == 256u);   // (from the kept one: no kernel call)
     CHECK_EQ(r.fake->liveBuffers(), withSurface);
     t3.reset();
-    for (uint32_t k = 0; k < 4; k++) {
+    constexpr uint32_t kRecentLimit = 16;
+    for (uint32_t k = 0; k < kRecentLimit; k++) {
         r.fake->addSurface(20 + k, 64, 64, 256, kBGRA);
         auto o = Texture::wrapSurface(*r.gpu, 20 + k, d, &why);
         CHECK(o != nullptr);
     }
-    CHECK_EQ(r.fake->liveBuffers(), withSurface - 1 + 4);   // surface 7's let go, the four others kept
+    CHECK_EQ(r.fake->liveBuffers(), withSurface - 1 + kRecentLimit);   // surface 7's let go, the recent others kept
     px = r.fake->surfaceBytes(7);
     CHECK(px.size() >= 4 && memcmp(px.data(), want, 4) == 0);
     // ...and a surface whose rows start at an offset and are 320 bytes apart (64-aligned, not 256-aligned): the Clear
@@ -7191,5 +7196,65 @@ TEST(a_load_of_what_a_pass_in_tiles_left_undefined_loads_nothing) {
         frame(LoadAction::kLoad);
         CHECK_EQ(r.fake->stats().tileLoads - before, tiles);
         CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+// Adreno 640 hardware LRZ end-to-end through CommandBuffer + FakeGpu: a cleared depth pass emits LRZ_CLEAR, enables
+// GRAS_LRZ_CNTL + RB_LRZ_CNTL with LRZ_WRITE for LESS+write, switches to read-only LRZ for EQUAL, and invalidates LRZ
+// cleanly on a mid-pass direction flip to GREATER, with zero FakeGpu faults.
+TEST(adreno640_hardware_lrz_activates_and_invalidates_cleanly) {
+    using namespace a6xx;
+    for (int gm = 0; gm < 2; gm++) {
+        Rig r;
+        auto col = target(r, 128, 96);
+        auto dep = depthTarget(r, 128, 96);
+        if (col == nullptr || dep == nullptr) return;
+        RenderPass pass;
+        pass.color0 = col.get();
+        pass.load = LoadAction::kClear;
+        pass.depth = dep.get();
+        pass.depthLoad = LoadAction::kClear;
+        pass.depthStore = gm ? StoreAction::kDontCare : StoreAction::kStore;
+        pass.clearDepth = 1.0;
+
+        render::Options o;
+        o.gmem = gm != 0;
+
+        // Draw 1: LESS + depthWrite -> LRZ enabled + LRZ_WRITE + FC_ENABLE
+        Draw d1 = wholeDraw(3, 128, 96);
+        d1.depth.compare = FUNC_LESS;
+        d1.depth.write = true;
+
+        // Draw 2: EQUAL (read-only) -> LRZ enabled, no LRZ_WRITE
+        Draw d2 = wholeDraw(3, 128, 96);
+        d2.depth.compare = FUNC_EQUAL;
+        d2.depth.write = false;
+
+        // Draw 3: GREATER + depthWrite -> flips direction, invalidates LRZ
+        Draw d3 = wholeDraw(3, 128, 96);
+        d3.depth.compare = FUNC_GREATER;
+        d3.depth.write = true;
+
+        auto cb = r.queue->commandBuffer();
+        CHECK(cb->draw(flatProgram(), pass, d1, Bindings{}, Bindings{}, o));
+        RenderPass cont = pass;
+        cont.load = LoadAction::kLoad;
+        cont.depthLoad = LoadAction::kLoad;
+        CHECK(cb->draw(flatProgram(), cont, d2, Bindings{}, Bindings{}, o));
+        CHECK(cb->draw(flatProgram(), cont, d3, Bindings{}, Bindings{}, o));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted || r.fake->stats().faults != 0) {
+            std::printf("       gm=%d err=%s fault=%s\n", gm, cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        }
+        const auto s = r.fake->stats();
+        CHECK_EQ(s.faults, 0u);
+        CHECK_EQ(s.lrzClears, 1u);
+        // Draws 1 & 2 had LRZ enabled (per tile in GMEM, once each in sysmem); draw 3 invalidated LRZ -> 0.
+        const uint32_t expectedLrzDraws = gm ? 2u * cb->counts().tiles : 2u;
+        CHECK_EQ(s.lrzDraws, expectedLrzDraws);
+        CHECK_EQ(s.lastDraw.grasLrzCntl, 0u);
+        CHECK_EQ(s.lastDraw.rbLrzCntl, 0u);
     }
 }

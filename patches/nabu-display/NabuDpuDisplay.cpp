@@ -113,6 +113,7 @@ struct Binding {
     uint64_t handoverQuiesceUs, handoverProgramUs, handoverResumeUs, handoverHaltedUs;
     IOReturn failure;
     bool powerOn;
+    bool vblankPausedForSleep;
     bool firstWorkerTraced;
     bool traceQuiesce;
     bool traceVbifPending;
@@ -1503,7 +1504,39 @@ IOReturn diagnosticRequest(OSObject *properties, bool desktopStarted) {
 extern "C" void nabu_dpu_power_changed(bool on) {
     auto b = __atomic_load_n(&NabuDpuDisplay::display, __ATOMIC_ACQUIRE);
     if (!b) return;
-    IOLockLock(b->stateLock); b->powerOn = on;
-    // Backlight off leaves timing/DMA active: retain the current surface lease.
-    IOLockWakeup(b->stateLock, b, false); IOLockUnlock(b->stateLock);
+    uint32_t sleepGate = 1;
+    PE_parse_boot_argn("nabu-dpu-sleep", &sleepGate, sizeof(sleepGate));
+    IOLockLock(b->submitLock);
+    if (!on) {
+        IOLockLock(b->stateLock);
+        b->powerOn = false;
+        // Backlight off leaves timing/DMA active: retain the current surface lease.
+        IOLockWakeup(b->stateLock, b, false);
+        IOLockUnlock(b->stateLock);
+        if (sleepGate && b->clock && !b->vblankPausedForSleep && !b->failure) {
+            NabuDpuVBlank::Sample irq{};
+            const auto fault = NabuDpuVBlank::pauseForHandover(b->clock, &irq);
+            b->vblankPausedForSleep = (fault == 0);
+            IOLog("NABU DPU: sleep vblank paused=%u fault=%u irq=%llu vsync=%llu\n",
+                unsigned(b->vblankPausedForSleep), fault, irq.irqCount, irq.masterSequence);
+        }
+    } else {
+        if (b->clock && b->vblankPausedForSleep && !b->failure) {
+            NabuDpuVBlank::Sample irq{};
+            const auto fault = NabuDpuVBlank::resumeAfterHandover(b->clock, &irq);
+            b->vblankPausedForSleep = false;
+            IOLog("NABU DPU: wake vblank resumed fault=%u frame=%u/%u enable=%#x\n",
+                fault, irq.frame[0], irq.frame[1], irq.topEnable);
+            if (fault) {
+                IOLockLock(b->stateLock);
+                b->failure = kIOReturnIOError;
+                IOLockUnlock(b->stateLock);
+            }
+        }
+        IOLockLock(b->stateLock);
+        b->powerOn = true;
+        IOLockWakeup(b->stateLock, b, false);
+        IOLockUnlock(b->stateLock);
+    }
+    IOLockUnlock(b->submitLock);
 }

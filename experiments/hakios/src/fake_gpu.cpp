@@ -1946,6 +1946,38 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             d.depthBase = base;
         }
         d.depthCntl = depthCntl;
+        const uint32_t grasLrz = reg(REG_A6XX_GRAS_LRZ_CNTL);
+        const uint32_t rbLrz = reg(REG_A6XX_RB_LRZ_CNTL);
+        d.grasLrzCntl = grasLrz;
+        d.rbLrzCntl = rbLrz;
+        if ((grasLrz & A6XX_GRAS_LRZ_CNTL_ENABLE) != 0) {
+            if ((rbLrz & A6XX_RB_LRZ_CNTL_ENABLE) == 0) {
+                fault(text("GRAS_LRZ_CNTL %#llx enables LRZ while RB_LRZ_CNTL %#llx leaves it off", grasLrz, rbLrz));
+                return false;
+            }
+            if (depthFormat == DEPTH6_NONE) {
+                fault("GRAS_LRZ_CNTL enables LRZ with no depth buffer bound");
+                return false;
+            }
+            const uint64_t lrzBase = reg64(REG_A6XX_GRAS_LRZ_BUFFER_BASE);
+            const uint32_t lrzPitchWord = reg(REG_A6XX_GRAS_LRZ_BUFFER_PITCH);
+            const uint64_t lrzPitch = uint64_t(fieldOf(lrzPitchWord, A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH__MASK, A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH__SHIFT))
+                                      << A6XX_GRAS_LRZ_BUFFER_PITCH_PITCH__SCALE;
+            const uint64_t lrzArray = uint64_t(fieldOf(lrzPitchWord, A6XX_GRAS_LRZ_BUFFER_PITCH_ARRAY_PITCH__MASK, A6XX_GRAS_LRZ_BUFFER_PITCH_ARRAY_PITCH__SHIFT))
+                                      << A6XX_GRAS_LRZ_BUFFER_PITCH_ARRAY_PITCH__SCALE;
+            if (lrzBase == 0 || lrzPitch == 0 || lrzArray < lrzPitch || at(lrzBase, lrzArray) == nullptr) {
+                fault(text("GRAS_LRZ_BUFFER_BASE %#llx (pitch %llu, array %llu): invalid or unmapped LRZ buffer", lrzBase, lrzPitch, lrzArray));
+                return false;
+            }
+            if ((grasLrz & A6XX_GRAS_LRZ_CNTL_FC_ENABLE) != 0) {
+                const uint64_t fcBase = reg64(REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE);
+                if (fcBase == 0 || (fcBase & 0xffu) != 0 || at(fcBase, 512) == nullptr) {
+                    fault(text("GRAS_LRZ_FAST_CLEAR_BUFFER_BASE %#llx: invalid or unmapped 512-byte fast-clear buffer", fcBase));
+                    return false;
+                }
+            }
+            stats_.lrzDraws++;
+        }
     }
     // the scissors inside the window
     auto scissor = [&](uint32_t tlReg, uint32_t* out) {
@@ -2575,6 +2607,18 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                         return false;
                     }
                     memcpy(d, &samples_, 8);
+                }
+                if (h.count == 1) {
+                    const uint32_t ev = fieldOf(p[0], CP_EVENT_WRITE_0_EVENT__MASK, CP_EVENT_WRITE_0_EVENT__SHIFT);
+                    if (ev == LRZ_CLEAR) {
+                        const uint64_t lrzBase = reg64(REG_A6XX_GRAS_LRZ_BUFFER_BASE);
+                        const uint64_t fcBase = reg64(REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE);
+                        if (lrzBase == 0 || at(lrzBase, 256) == nullptr || fcBase == 0 || (fcBase & 0xffu) != 0 || at(fcBase, 512) == nullptr) {
+                            fault(text("LRZ_CLEAR with invalid LRZ base %#llx or fast-clear base %#llx", lrzBase, fcBase));
+                            return false;
+                        }
+                        stats_.lrzClears++;
+                    }
                 }
                 if (h.count == 4) {
                     uint64_t to = p[1] | uint64_t(p[2]) << 32;

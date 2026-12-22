@@ -416,6 +416,8 @@ private:
         uint64_t staticSet = 0;
         bool nonStatic = false;     // a draw of the pass went into the groups by register: no static group after it (render.cpp)
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
+        render::LrzPassState lrz{}; // Adreno 640 LRZ pass tracking (active on cleared depth passes)
+        bool lrzActive = false;     // true when this pass initialized an LRZ buffer (even if invalidated mid-pass)
     };
     void closePass();
     // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)
@@ -492,6 +494,7 @@ private:
     std::mutex lock_;
     std::condition_variable done_;
     bool finished_ = false;                             // (under lock_) the handlers have run: waitUntilCompleted returns
+    bool batchInitialized_ = false;                     // 3D static state already emitted in this command buffer
     uint32_t fence_ = 0;
 public:
     uint32_t fenceNumber() const { return fence_; }   // its submission's, once committed (0 before; metal_canary)

@@ -39,6 +39,7 @@
 
 #include "hakios-metal/compute.hpp"
 #include "hakios-metal/kernel.hpp"
+#include "hakios-metal/lrz.hpp"
 #include "hakios-metal/pm4.hpp"
 
 namespace hakios::metal {
@@ -448,6 +449,7 @@ struct Options {
     bool renderCntl = true;      // RB_RENDER_CNTL = CCUSINGLECACHELINESIZE(2) (r3d writes 0: renderCntlZero)
     bool renderCntlZero = false;
     bool lrzOff = true;          // GRAS_LRZ_CNTL 0, RB_LRZ_CNTL 0, GRAS_LRZ_BUFFER_BASE/PITCH/FAST_CLEAR_BUFFER_BASE 0
+    bool lrz = true;             // enable Adreno 640 hardware LRZ on cleared depth passes (disabled when HACKIOS_LRZ=0)
     bool programConfig = true;   // HLSQ_INVALIDATE_CMD (vs..fs, gfx_ibo), SP_xS_CONFIG and HLSQ_xS_CNTL for the five stages, SP_IBO_COUNT 0
     bool programVs = true;       // SP_VS_CTRL_REG0, INSTRLEN, the OBJ_START block, HW_STACK_OFFSET, the preload, the immediates
     bool programFs = true;       // the same for the FS
@@ -640,7 +642,7 @@ bool encode(pm4::Stream& stream, const Program& program, const RenderPass& pass,
 // tail into the pass's TABLE. encode is the three over one table.
 // (SKIP_CLEARS: colour attachments whose Clear a GMEM pass does in its tiles instead)
 bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, uint8_t* tableCpu, std::string* why,
-                 const Options& options = Options{}, uint32_t skipClears = 0);
+                 const Options& options = Options{}, uint32_t skipClears = 0, const LrzPassState* lrzState = nullptr);
 // (GMEM: the pass's plan when it is drawn in tiles -- the attachments' bins in RB_MRT's BASE_GMEM, a framebuffer fetch
 // reading its bin in GMEM; nullptr in sysmem. AFTER_FETCH: the draw before it in the pass read its attachments too, so
 // in raster order a fetch needs no barrier)
@@ -651,7 +653,8 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
 bool encodeInPass(pm4::Stream& stream, const Program& program, const RenderPass& pass, const Draw& draw,
                   const Bindings& vsBindings, const Bindings& fsBindings, uint64_t vsProgram, uint64_t fsProgram,
                   uint64_t table, uint8_t* tableCpu, std::string* why, const Options& options = Options{}, const GmemPlan* gmem = nullptr,
-                  bool afterFetch = false, pm4::Stream* statics = nullptr, bool staticsCached = false);
+                  bool afterFetch = false, pm4::Stream* statics = nullptr, bool staticsCached = false,
+                  const LrzPassState* lrzState = nullptr, const LrzDrawResult* lrzDraw = nullptr);
 void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& options = Options{});
 
 // A pass with no draw: the batch start, the pass begin, the Clear's fill, the tail. What -[MTLRenderCommandEncoder

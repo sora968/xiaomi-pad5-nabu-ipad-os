@@ -127,7 +127,9 @@ class NativeAdrenoA6xxPower final {
     IOReturn update(uint32_t, uint32_t, uint32_t, uint32_t);
     IOReturn poll(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
     IOReturn ring();
-    IOReturn buildTables(const NativeAdrenoA6xxOpp &);
+    IOReturn buildTables(const NativeAdrenoA6xxOpp &, bool multiOpp = false);
+    IOReturn enableCxInternal(const NativeAdrenoA6xxIo &, uint32_t doorbellOffset,
+        uint32_t doorbellValue, uint32_t gpuKhz, bool multiOpp);
     IOReturn openQmp();
     IOReturn sendQmp(const char *);
     IOReturn voteRails();
@@ -144,6 +146,10 @@ public:
     /* doorbell is the AOP IPC register (byte offset, value) in the doorbell window. */
     IOReturn enableCx(const NativeAdrenoA6xxIo &, uint32_t doorbellOffset,
         uint32_t doorbellValue, uint32_t gpuKhz = 675000);
+    /* Multi-OPP variant: loads all 4 A640 stock OPPs (257/499.2/585/675 MHz)
+     * with matched DDR bandwidths (1.8..15 GB/s) for runtime HFI DVFS. */
+    IOReturn enableCxMultiOpp(const NativeAdrenoA6xxIo &, uint32_t doorbellOffset,
+        uint32_t doorbellValue, uint32_t initialGpuKhz = 675000);
     IOReturn enableGx();
     IOReturn stop(bool dmaStopped);
     const NativeAdrenoA6xxTables &tables() const { return tables_; }

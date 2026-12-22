@@ -8,7 +8,7 @@
 namespace h022 __attribute__((visibility("hidden"))) {
 enum : unsigned { Split = 1, Handles = 2, Descriptors = 4, Transport = 8, DrawKey = 16, All = 31 };
 #ifndef H022_DEFAULT_MASK
-#define H022_DEFAULT_MASK 0
+#define H022_DEFAULT_MASK (Split | Handles | Descriptors | Transport)
 #endif
 static_assert((H022_DEFAULT_MASK & ~All) == 0, "known feature mask");
 inline unsigned mask() {

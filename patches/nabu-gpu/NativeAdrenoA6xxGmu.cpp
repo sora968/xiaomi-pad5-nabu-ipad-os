@@ -46,6 +46,36 @@ void acquire()
 {
     __asm__ volatile("dmb oshld" ::: "memory");
 }
+
+volatile uint32_t gDesiredOpp = 1;
+volatile uint32_t gDesiredKeepAlive = 1;
+volatile uint32_t gActiveKeepAliveFlag = 1;
+volatile uint32_t gSubmitActiveCount = 0;
+uint32_t gActiveOpp = 1;
+bool gActiveKeepAlive = true;
+}
+
+extern "C" void native_adreno_gmu_request_opp(uint32_t gpuIndex1Based, bool gxKeepAlive)
+{
+    if (gpuIndex1Based < 1) gpuIndex1Based = 1;
+    if (gpuIndex1Based > 4) gpuIndex1Based = 4;
+    __atomic_store_n(&gDesiredOpp, gpuIndex1Based, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDesiredKeepAlive, gxKeepAlive ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" bool native_adreno_gmu_is_gx_awake(void)
+{
+    return __atomic_load_n(&gActiveKeepAliveFlag, __ATOMIC_ACQUIRE) != 0;
+}
+
+extern "C" void native_adreno_gmu_submit_enter(void)
+{
+    __atomic_add_fetch(&gSubmitActiveCount, 1u, __ATOMIC_SEQ_CST);
+}
+
+extern "C" void native_adreno_gmu_submit_leave(void)
+{
+    __atomic_sub_fetch(&gSubmitActiveCount, 1u, __ATOMIC_SEQ_CST);
 }
 
 IOReturn NativeAdrenoA6xxGmu::read(uint32_t domain, uint32_t offset, uint32_t *value)
@@ -672,13 +702,30 @@ IOReturn NativeAdrenoA6xxGmu::start(const NativeAdrenoA6xxGmuConfig &config)
             return kIOReturnBadArgument;
         }
     }
-    NativeAdrenoA6xxOpp opp{};
+    const uint32_t gpuLevels = config.tables->performance[0];
     if (config.buffers[4].bytes < HfiRequiredBytes || config.buffers[3].bytes > 0x100000 ||
-        config.tables->performance[0] != 2 || config.tables->performance[1] != 2 ||
-        !nativeAdrenoA640Opp(config.tables->performance[7], &opp) ||
+        (gpuLevels != 2 && gpuLevels != 5) || config.tables->performance[1] != 2 ||
         config.tables->performance[53] != 200000 ||
-        config.tables->bandwidth[0] != 2 || (config.chipId >> 16) != 0x0604) {
+        config.tables->bandwidth[0] != gpuLevels || (config.chipId >> 16) != 0x0604) {
         return kIOReturnBadArgument;
+    }
+    NativeAdrenoA6xxOpp opp{};
+    uint32_t bootIndex = 1;
+    for (uint32_t lvl = 1; lvl < gpuLevels; ++lvl) {
+        NativeAdrenoA6xxOpp check{};
+        const uint32_t voteWord = config.tables->performance[2 + lvl * 3];
+        const uint32_t khzWord = config.tables->performance[4 + lvl * 3];
+        if (!nativeAdrenoA640Opp(khzWord, &check)) {
+            return kIOReturnBadArgument;
+        }
+        if (gpuLevels == 2 || (voteWord & 0xff) == config.tables->gfxIndex) {
+            bootIndex = lvl;
+            opp = check;
+        }
+    }
+    if (!opp.gpuKhz) {
+        bootIndex = gpuLevels - 1;
+        nativeAdrenoA640Opp(config.tables->performance[4 + bootIndex * 3], &opp);
     }
 
     config_ = config;
@@ -797,15 +844,20 @@ IOReturn NativeAdrenoA6xxGmu::start(const NativeAdrenoA6xxGmuConfig &config)
         return result;
     }
 
-    /* The compressed off/active tables select index 1 for both GPU and DDR. */
+    /* Select initial OPP index (1 for 2-entry stock table, 1..4 for multi-OPP). */
     report_.phase = PerformanceVote;
-    const uint32_t votePayload[] = {1, 1, 1};
+    const uint32_t votePayload[] = {bootIndex, 1, bootIndex};
     result = exchange(30, votePayload, 3);
     if (result) {
         return result;
     }
-    IOLog("NativeAdrenoGmu: stock OPP acknowledged gpu-khz=%u ddr-kbps=%u gpu-index=1 bw-index=1\n",
-        opp.gpuKhz, opp.ddrKbps);
+    gActiveOpp = bootIndex;
+    gActiveKeepAlive = true;
+    __atomic_store_n(&gDesiredOpp, bootIndex, __ATOMIC_RELEASE);
+    __atomic_store_n(&gDesiredKeepAlive, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gActiveKeepAliveFlag, 1u, __ATOMIC_RELEASE);
+    IOLog("NativeAdrenoGmu: stock OPP acknowledged gpu-khz=%u ddr-kbps=%u gpu-index=%u bw-index=%u levels=%u\n",
+        opp.gpuKhz, opp.ddrKbps, bootIndex, bootIndex, gpuLevels);
     /* adreno_start: OOB GPU set (HFI v2 bits 30/31) powers GX, then A640 sends
      * H2F_MSG_START (a6xx_gmu_hfi_start_msg). */
     report_.phase = GpuWake;
@@ -952,6 +1004,48 @@ IOReturn NativeAdrenoA6xxGmu::poll()
     }
     if (result) {
         return result;
+    }
+
+    /* Apply pending runtime HFI DVFS / standby transitions when multi-OPP is loaded. */
+    if (config_.tables && config_.tables->performance[0] == 5) {
+        const uint32_t wantOpp = __atomic_load_n(&gDesiredOpp, __ATOMIC_ACQUIRE);
+        const bool wantKeepAlive = __atomic_load_n(&gDesiredKeepAlive, __ATOMIC_ACQUIRE) != 0;
+        if (wantKeepAlive && !gActiveKeepAlive) {
+            result = keepAlive(true);
+            if (result) return result;
+            gActiveKeepAlive = true;
+            __atomic_store_n(&gActiveKeepAliveFlag, 1u, __ATOMIC_RELEASE);
+        }
+        if (wantKeepAlive && wantOpp >= 1 && wantOpp <= 4 && wantOpp != gActiveOpp) {
+            const uint32_t votePayload[] = {wantOpp, 1, wantOpp};
+            result = exchange(30, votePayload, 3);
+            if (result) return result;
+            gActiveOpp = wantOpp;
+        } else if (!wantKeepAlive && gActiveKeepAlive) {
+            /* Dekker-paired guard with writeWptr: mark GX asleep first, fence, then
+             * re-check gSubmitActiveCount so MMIO never races with GX power collapse. */
+            __atomic_store_n(&gActiveKeepAliveFlag, 0u, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&gSubmitActiveCount, __ATOMIC_SEQ_CST) != 0 ||
+                __atomic_load_n(&gDesiredKeepAlive, __ATOMIC_ACQUIRE) != 0) {
+                __atomic_store_n(&gActiveKeepAliveFlag, 1u, __ATOMIC_RELEASE);
+            } else {
+                if (gActiveOpp != 1) {
+                    const uint32_t idleVote[] = {1, 1, 1};
+                    result = exchange(30, idleVote, 3);
+                    if (result) {
+                        __atomic_store_n(&gActiveKeepAliveFlag, 1u, __ATOMIC_RELEASE);
+                        return result;
+                    }
+                    gActiveOpp = 1;
+                }
+                result = keepAlive(false);
+                if (result) {
+                    __atomic_store_n(&gActiveKeepAliveFlag, 1u, __ATOMIC_RELEASE);
+                    return result;
+                }
+                gActiveKeepAlive = false;
+            }
+        }
     }
 
     report_.phase = Ready;

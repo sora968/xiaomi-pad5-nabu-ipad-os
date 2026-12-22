@@ -599,14 +599,43 @@ IOReturn NativeAdrenoScheduler::advance()
             }
         }
         while (submit_->outstanding() < 8) {
+            /* Prioritize ready jobs blocking an active display scanout read (plus their
+             * immediate producer dependencies) to cut compositor 1% low-frame stalls
+             * without changing queue-FIFO or dependency ordering. */
+            uint64_t displayUrgent = 0;
+            for (const NativeAdrenoSurfaceRead *read : reads_) {
+                if (read && !read->cancelled) {
+                    displayUrgent |= read->writers;
+                }
+            }
+            for (uint32_t hop = 0; hop < 2 && displayUrgent; ++hop) {
+                uint64_t expanded = displayUrgent;
+                uint64_t scan = displayUrgent;
+                while (scan) {
+                    const uint32_t idx = uint32_t(__builtin_ctzll(scan));
+                    scan &= scan - 1;
+                    if (jobs_[idx].accepted) {
+                        expanded |= jobs_[idx].producers;
+                    }
+                }
+                if (expanded == displayUrgent) {
+                    break;
+                }
+                displayUrgent = expanded;
+            }
             Job *selected=nullptr;
+            bool selectedUrgent=false;
             for (Job &job : jobs_) {
                 if (!job.accepted || job.hardware || heads_[job.queue] != &job ||
                     !dependenciesReady(job)) {
                     continue;
                 }
-                if(!selected || job.completion<selected->completion) {
+                const uint64_t bit = UINT64_C(1) << size_t(&job - jobs_);
+                const bool urgent = (displayUrgent & bit) != 0;
+                if(!selected || (urgent && !selectedUrgent) ||
+                    (urgent==selectedUrgent && job.completion<selected->completion)) {
                     selected=&job;
+                    selectedUrgent=urgent;
                 }
             }
             if(!selected) {

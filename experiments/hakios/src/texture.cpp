@@ -482,8 +482,9 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
         // an image is optimal): the flag buffer first, then the tiled data, at offsets fdl gives
 #ifdef HAKIOS_METAL_MESA
         if (desc.type != TextureType::k2D || desc.mipLevels != 1 || desc.samples != 1 ||
-            (desc.format != PixelFormat::kRGBA8Unorm && desc.format != PixelFormat::kBGRA8Unorm)) {
-            refuse(why, std::string("a compressed ") + info->name + " texture: one level of 2D, single-sampled RGBA8Unorm or BGRA8Unorm is what is served");
+            (desc.format != PixelFormat::kRGBA8Unorm && desc.format != PixelFormat::kBGRA8Unorm &&
+             desc.format != PixelFormat::kRGBA8UnormSrgb && desc.format != PixelFormat::kBGRA8UnormSrgb)) {
+            refuse(why, std::string("a compressed ") + info->name + " texture: one level of 2D, single-sampled RGBA8/BGRA8 (unorm or sRGB) is what is served");
             return nullptr;
         }
         // (no kernel stores into one: before A7XX a storage image is left uncompressed, there being no UBWC through the
@@ -578,6 +579,32 @@ bool regionFits(const Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32
 uint64_t Texture::depthPlaneBytes() const {
     if (info_->depth && desc_.samples > 1) return depthMsaaBytes(*info_, desc_.width, desc_.height, desc_.samples);
     return info_->depth ? depthBytes(*info_, desc_.width, desc_.height) : buffer_->length();
+}
+
+std::shared_ptr<Buffer> Texture::ensureLrzBuffer(Gpu& gpu, render::LrzLayout* outLayout, std::string* why) const {
+    if (!info_->depth || (desc_.type != TextureType::k2D && desc_.type != TextureType::k2DMultisample)) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> g(lrzLock_);
+    if (lrzBuffer_ != nullptr) {
+        if (outLayout != nullptr) *outLayout = lrzLayout_;
+        return lrzBuffer_;
+    }
+    const render::LrzLayout layout = render::computeLrzLayout(desc_.width, desc_.height, desc_.samples);
+    if (!layout.valid || !layout.fastClearOk) {
+        return nullptr;
+    }
+    std::shared_ptr<Buffer> buf = newBuffer(gpu, layout.totalBytes, why);
+    if (buf == nullptr) {
+        return nullptr;
+    }
+    if (buf->contents() != nullptr) {
+        memset(buf->contents(), 0, layout.totalBytes);
+    }
+    lrzLayout_ = layout;
+    lrzBuffer_ = std::move(buf);
+    if (outLayout != nullptr) *outLayout = lrzLayout_;
+    return lrzBuffer_;
 }
 uint64_t Texture::stencilOffset() const {
     if (!info_->stencil) return 0;

@@ -718,6 +718,7 @@ bool CommandBuffer::dispatchAny(const Kernel& k, const uint32_t* groups, const B
         return refuseWork(why);
     }
     counts_.dispatches++;
+    batchInitialized_ = false;   // compute dispatch may clobber 3D static/border-color state
     const std::vector<uint32_t>& w = added.words();
     closePass();   // a dispatch reads what the draws before it wrote: their pass's tail first
     stampStart(kPassDispatch, groups ? groups[0] : 0, groups ? groups[1] : 0);
