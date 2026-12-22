@@ -9,7 +9,7 @@ on:
       - 'experiments/hakios/**'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-hakios-metal-${{ github.ref }}
@@ -494,3 +494,19 @@ jobs:
             out/hakios-metal-ios/SHA256SUMS.txt
             out/hakios-metal-ios/build-manifest.json
           retention-days: 30
+
+      - name: Publish rolling pre-release asset for direct download
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="metal-driver-latest"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --prerelease \
+              --title "HakiOS Metal Driver (Latest arm64 iOS 16.5)" \
+              --notes "Automated CI build of libhackios001-metal.dylib for Xiaomi Pad 5 (nabu) Adreno 640."
+          fi
+          gh release upload "$TAG" --clobber \
+            out/hakios-metal-ios/libhackios001-metal.dylib \
+            out/hakios-metal-ios/SHA256SUMS.txt \
+            out/hakios-metal-ios/build-manifest.json
