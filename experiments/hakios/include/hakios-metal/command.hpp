@@ -433,6 +433,9 @@ private:
         DepthState lastDepth{};
         StencilState lastStencil{};
         bool lastLrzEnabled = false;
+        bool lastVfdValid = false;
+        const Program* lastProgramPtr = nullptr;
+        uint32_t lastIndexType = 0;
     };
     void closePass();
     // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)

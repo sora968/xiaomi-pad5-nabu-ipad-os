@@ -1977,32 +1977,33 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     // each used fetch by Metal buffer index (BASE, SIZE to the bound end, STRIDE); the 32 fetch sizes were zeroed at the
     // batch start, so an unused fetch reads nothing (fd6_emit.cc:1056-1059).
     if (o.vfd) {
-        reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, 0);
-        reg(stream, REG_A6XX_VFD_MULTIVIEW_CNTL, 0);
-        regs(stream, REG_A6XX_VFD_CONTROL_0,
-             {A6XX_VFD_CONTROL_0_FETCH_CNT(fetch.count) | A6XX_VFD_CONTROL_0_DECODE_CNT(fetch.count),
-              vfdControl1(vs.vertexIdRegid, vs.instanceIdRegid, kRegidNone, kRegidNone), vfdControl2None(), vfdControl3None(), vfdControl4None(),
-              vfdControl5None(), 0});
-        if (fetch.count != 0) {
-            uint32_t dec[2 * kMaxVertexAttributes], dst[kMaxVertexAttributes];
-            for (uint32_t loc = 0; loc < fetch.count; loc++) {
-                dec[2 * loc] = fetch.decode[loc];
-                dec[2 * loc + 1] = fetch.stepRate[loc];
-                dst[loc] = fetch.dest[loc];
+        if (o.vfdStatic) {
+            reg(stream, REG_A6XX_PC_MULTIVIEW_CNTL, 0);
+            reg(stream, REG_A6XX_VFD_MULTIVIEW_CNTL, 0);
+            regs(stream, REG_A6XX_VFD_CONTROL_0,
+                 {A6XX_VFD_CONTROL_0_FETCH_CNT(fetch.count) | A6XX_VFD_CONTROL_0_DECODE_CNT(fetch.count),
+                  vfdControl1(vs.vertexIdRegid, vs.instanceIdRegid, kRegidNone, kRegidNone), vfdControl2None(), vfdControl3None(), vfdControl4None(),
+                  vfdControl5None(), 0});
+            if (fetch.count != 0) {
+                uint32_t dec[2 * kMaxVertexAttributes], dst[kMaxVertexAttributes];
+                for (uint32_t loc = 0; loc < fetch.count; loc++) {
+                    dec[2 * loc] = fetch.decode[loc];
+                    dec[2 * loc + 1] = fetch.stepRate[loc];
+                    dst[loc] = fetch.dest[loc];
+                }
+                stream.registers(REG_A6XX_VFD_DECODE_INSTR, dec, 2 * fetch.count);
+                stream.registers(REG_A6XX_VFD_DEST_CNTL_INSTR, dst, fetch.count);
             }
-            stream.registers(REG_A6XX_VFD_DECODE_INSTR, dec, 2 * fetch.count);
-            stream.registers(REG_A6XX_VFD_DEST_CNTL_INSTR, dst, fetch.count);
+            reg(stream, REG_A6XX_PC_RESTART_INDEX, draw.indexBuffer != nullptr && draw.indexType == 0 ? 0xffffu : 0xffffffffu);
+        }
+        if (fetch.count != 0) {
             for (uint32_t bi = 0; bi < kMaxVertexBuffers; bi++) {
                 if (!fetch.used[bi]) continue;
                 regs(stream, regVfdFetchBase(bi), {uint32_t(fetch.base[bi]), uint32_t(fetch.base[bi] >> 32), fetch.size[bi], fetch.stride[bi]});
             }
         }
-        // the vertex id's offset (an indexed draw's base vertex) and the first instance, as tu6_emit_vs_params writes
-        // them (tu_cmd_buffer.cc:6178-6180): the fetch of per-instance attributes starts there, while the instance id
-        // the VS reads stays zero based and Metal's base is added from the driver params below; the restart index the
-        // index type's all-ones (vk_index_to_restart: 0xffff for 16-bit indices, tu_cmd_buffer.cc:2840-2862)
+        // the vertex id's offset (an indexed draw's base vertex) and the first instance
         regs(stream, REG_A6XX_VFD_INDEX_OFFSET, {draw.indexBuffer != nullptr ? uint32_t(draw.baseVertex) : draw.vertexStart, draw.baseInstance});
-        reg(stream, REG_A6XX_PC_RESTART_INDEX, draw.indexBuffer != nullptr && draw.indexType == 0 ? 0xffffu : 0xffffffffu);
     }
     // 12. the VPC link (tu6_emit_vpc, tu_pipeline.cc:890-1070; fd6 emit_vpc, fd6_program.cc:558-908) from render::link's
     // result: SP_VS_OUT_REG two entries a register, SP_VS_VPC_DST_REG four locations a register, VPC_VS_PACK (stride,
@@ -4045,6 +4046,10 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
                 open_->lastLrzEnabled == curLrzEn) {
                 encodeOptions.blendZsa = false;
             }
+            const uint32_t curIdxKey = curIndexed ? (d.indexType == 0 ? 1u : 2u) : 0u;
+            if (!gmem && open_->lastVfdValid && open_->lastProgramPtr == &program && open_->lastIndexType == curIdxKey) {
+                encodeOptions.vfdStatic = false;
+            }
         }
     }
     if (gmemOff_ & kGmemFetchBarrier) encodeOptions.fbReadOrdered = false;
@@ -4253,7 +4258,7 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
         if (open_->dual) forgot = appendDeduped(open_->sysStream, bodySys, open_->regs) || forgot;
         if (forgot) {
             staticKey.clear();
-            open_->lastRastValid = open_->lastVpScissorValid = open_->lastBlendZsaValid = false;
+            open_->lastRastValid = open_->lastVpScissorValid = open_->lastBlendZsaValid = open_->lastVfdValid = false;
         } else if (!open_->gmem) {
             open_->lastRastValid = true;
             open_->lastCullMode = d.cullMode;
@@ -4268,6 +4273,9 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
             open_->lastDepth = d.depth;
             open_->lastStencil = d.stencil;
             open_->lastLrzEnabled = lrzActive && lrzRes.enabled;
+            open_->lastVfdValid = true;
+            open_->lastProgramPtr = &program;
+            open_->lastIndexType = d.indexBuffer != nullptr ? (d.indexType == 0 ? 1u : 2u) : 0u;
         }
         std::swap(open_->staticKey, staticKey);
         keySpare = std::move(staticKey);

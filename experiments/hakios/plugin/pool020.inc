@@ -10,6 +10,34 @@ struct hm_memoryless {
 static uint64_t hm_memoryless_gives,hm_memoryless_bytes,hm018phys;
 static struct hm_memoryless hm_memoryless_kept[HM_MEMORYLESS_SLOTS];
 static pthread_mutex_t hm_memoryless_lock=PTHREAD_MUTEX_INITIALIZER;
+#include <dispatch/dispatch.h>
+static BOOL hm_memoryless_pressure_blocked;
+static dispatch_source_t hm_memoryless_pressure_src;
+static void hm_memoryless_watch_pressure(void){
+ static dispatch_once_t once;
+ dispatch_once(&once,^{
+  hm_memoryless_pressure_src=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,DISPATCH_MEMORYPRESSURE_NORMAL|DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0));
+  if(hm_memoryless_pressure_src){
+   dispatch_source_set_event_handler(hm_memoryless_pressure_src,^{@autoreleasepool{
+    unsigned long flags=dispatch_source_get_data(hm_memoryless_pressure_src);
+    hakios_metal_texture *rel[HM_MEMORYLESS_SLOTS]; unsigned nr=0;
+    pthread_mutex_lock(&hm_memoryless_lock);
+    if(flags&(DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL)){
+     hm_memoryless_pressure_blocked=YES;
+     for(unsigned i=0;i<HM_MEMORYLESS_SLOTS;i++){
+      if(hm_memoryless_kept[i].texture){
+       hm_memoryless_bytes-=hm_memoryless_kept[i].bytes;hm018phys-=hm_memoryless_kept[i].phys;
+       rel[nr++]=hm_memoryless_kept[i].texture;hm_memoryless_kept[i].texture=NULL;
+      }
+     }
+    }else if(flags&DISPATCH_MEMORYPRESSURE_NORMAL){hm_memoryless_pressure_blocked=NO;}
+    pthread_mutex_unlock(&hm_memoryless_lock);
+    for(unsigned i=0;i<nr;i++)hakios_metal_texture_free(rel[i]);
+   }});
+   dispatch_resume(hm_memoryless_pressure_src);
+  }
+ });
+}
 static struct {unsigned made,again,kept,freed;} hm_memoryless_stat;
 __attribute__((visibility("hidden"))) extern uint64_t h018bytes(hakios_metal_texture*);
 __attribute__((visibility("hidden"))) extern int h018ready(hakios_metal_texture*,hakios_metal_device*);
@@ -69,9 +97,10 @@ static hakios_metal_texture *hm_memoryless_take(unsigned type,unsigned format,un
  hm019sample(&b);pthread_mutex_unlock(&hm_memoryless_lock);hm018finish(&b);return t;
 }
 static void hm_memoryless_give(hakios_metal_texture*t,unsigned type,unsigned format,unsigned width,unsigned height,unsigned levels,MTLTextureUsage usage,uint64_t owner,id device){
+ hm_memoryless_watch_pressure();
  struct hm018batch b;b.n=b.nr=0;const uint64_t bytes=hm_memoryless_size(format,width,height,levels);struct hm_memoryless in={t,type,format,width,height,levels,usage,bytes,0,owner,h018bytes(t),hakios_metal_texture_resource_id(t),NO};
  pthread_mutex_lock(&hm_memoryless_lock);hm018sync(&b);hm018record(&b,5,0,255,in);
- while(bytes&&bytes<=HM_MEMORYLESS_KEEP){
+ while(!hm_memoryless_pressure_blocked&&bytes&&bytes<=HM_MEMORYLESS_KEEP){
   int hole=-1,old=-1,alternative=-1;unsigned peers=0;
   for(int i=0;i<HM_MEMORYLESS_SLOTS;i++){struct hm_memoryless*k=&hm_memoryless_kept[i];if(!k->texture){if(hole<0)hole=i;continue;}
    if(old<0||k->given<hm_memoryless_kept[old].given)old=i;
