@@ -15,28 +15,39 @@ static bool eligible024ColorFmt(PixelFormat fmt) {
 static bool eligible024(const Program& p,const RenderPass& rp,const Draw& d,const Bindings& vs,const Bindings& fs) {
     // Keep depth-buffered passes on GMEM+LRZ (avoids DRAM depth writeback on DontCare
     // and avoids sub-1.5ms multi-pass depth passes stalling in sysmem).
+    // Allow multi-MRT (e.g. CoreAnimation main pass carrying color0 + RGBA16F + R32F mask)
+    // and fbRead programmable blending: in GMEM, fbRead reads on-chip SRAM with rasterizer
+    // ordering instead of flushing 16-32 MB through DRAM per draw, and likelyTouched narrows
+    // GMEM bins to only drawn attachments. adaptive024 only switches if GMEM saves >=500us & >=12.5%.
     if(!rp.color0||rp.depth||rp.stencil||d.indirect||d.visibilityMode||d.visibility||
-       d.primitive!=Primitive::kTriangle||p.fs.fbRead||p.fs.dualSrcBlend||
+       d.primitive!=Primitive::kTriangle||p.fs.dualSrcBlend||
        p.vs.k.numSsbos||p.fs.k.numSsbos||p.vs.k.numIbos||p.fs.k.numIbos)return false;
-    for(unsigned i=1;i<kMaxColorOutputs-1;i++)if(rp.more[i].texture)return false;
-    for(const Texture*t:{rp.color0,rp.more[0].texture}) {
+    if(rp.level||rp.slice)return false;
+    for(unsigned i=0;i<kMaxColorOutputs;i++) {
+        const Texture* t = i==0 ? rp.color0 : rp.more[i-1].texture;
         if(!t)continue;
-        if(!eligible024ColorFmt(t->format())||t->type()!=TextureType::k2D||t->samples()!=1||t->levels()!=1||t->staging())return false;
+        const uint32_t lv = i==0 ? rp.level : rp.more[i-1].level;
+        const uint32_t sl = i==0 ? rp.slice : rp.more[i-1].slice;
+        if(lv||sl||!eligible024ColorFmt(t->format())||t->type()!=TextureType::k2D||t->samples()!=1||t->levels()!=1||t->staging())return false;
     }
-    if(rp.level||rp.slice||rp.more[0].level||rp.more[0].slice)return false;
     for(const Kernel*k:{&p.vs.k,&p.fs.k})for(unsigned i=0;i<k->numTextureSlots&&i<kMaxTextureSlots;i++)
-        if(k->textures[i].fbTarget||k->textures[i].kind==kTexImage)return false;
+        if(k->textures[i].kind==kTexImage)return false;
     auto overlap=[](const Buffer*a,const Buffer*b){
         if(!a||!b)return false;
         if(a==b||a->bo().handle()==b->bo().handle())return true;
         uint64_t l=a->gpuAddress(),r=b->gpuAddress();return l<=r?r-l<a->bo().size():l-r<b->bo().size();
     };
-    if(rp.more[0].texture&&overlap(rp.color0->buffer().get(),rp.more[0].texture->buffer().get()))return false;
-    for(const Texture*t:{rp.color0,rp.more[0].texture})if(t) {
-        if(overlap(t->buffer().get(),d.indexBuffer))return false;
+    for(unsigned i=0;i<kMaxColorOutputs;i++) {
+        const Texture* ti = i==0 ? rp.color0 : rp.more[i-1].texture;
+        if(!ti)continue;
+        for(unsigned j=i+1;j<kMaxColorOutputs;j++) {
+            const Texture* tj = rp.more[j-1].texture;
+            if(tj&&overlap(ti->buffer().get(),tj->buffer().get()))return false;
+        }
+        if(overlap(ti->buffer().get(),d.indexBuffer))return false;
         for(const Bindings*b:{&vs,&fs}) {
-            for(const auto&x:b->buffers)if(overlap(t->buffer().get(),x.buffer))return false;
-            for(const Texture*x:b->textures)if(x&&(overlap(t->buffer().get(),x->buffer().get())||(x->staging()&&overlap(t->buffer().get(),x->staging()->buffer().get()))))return false;
+            for(const auto&x:b->buffers)if(overlap(ti->buffer().get(),x.buffer))return false;
+            for(const Texture*x:b->textures)if(x&&(overlap(ti->buffer().get(),x->buffer().get())||(x->staging()&&overlap(ti->buffer().get(),x->staging()->buffer().get()))))return false;
         }
     }
     return true;
