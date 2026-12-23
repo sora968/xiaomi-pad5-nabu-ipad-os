@@ -201,7 +201,7 @@ void CommandQueue::giveBuffer(std::shared_ptr<Buffer> b) {
     // (only one no one else holds, of a size takeBuffer makes: a piece's buffer kept elsewhere is still someone's)
     if (b == nullptr || b.use_count() != 1 || b->contents() == nullptr || b->length() != sizeClass(b->length())) return;
     std::lock_guard<std::mutex> g(poolLock_);
-    if (freeBytes_ + b->length() > (32ull << 20)) return;
+    if (freeBytes_ + b->length() > (64ull << 20)) return;
     freeBytes_ += b->length();
     freeBuffers_[b->length()].push_back(std::move(b));
 }
@@ -284,7 +284,7 @@ struct SurfaceEntry {
     SurfaceInfo info;
 };
 std::map<std::pair<const Gpu*, uint32_t>, SurfaceEntry> gSurfaceIds;
-constexpr size_t kRecentSurfaces = 16;
+constexpr size_t kRecentSurfaces = 32;
 std::vector<std::pair<const Gpu*, std::shared_ptr<Buffer>>> gRecentSurfaces;   // (the last one wrapped at the back)
 
 // with the lock held: B wrapped just now; what falls out of the recent ones goes to *DROPPED, let go by the caller after

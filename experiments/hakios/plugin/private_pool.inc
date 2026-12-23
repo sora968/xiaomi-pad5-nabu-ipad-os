@@ -2,10 +2,10 @@ extern int h054privateReady(hakios_metal_texture*,hakios_metal_device*);
 extern int h053isCompressed(hakios_metal_texture*);
 /* Private single-sample color targets (linear and UBWC-compressed). Ownership and
  * all-use completion are checked before pooling. Reuse preserves fresh-zero backing
- * and CPU fencing. 12 slots / 64 MiB (max 32 MiB/target), 750 ms idle expiry,
+ * and CPU fencing. 32 slots / 128 MiB (max 32 MiB/target), 750 ms idle expiry,
  * instant release on memory pressure. */
-#define HM053_SLOTS 12
-#define HM053_BUDGET (64ull<<20)
+#define HM053_SLOTS 32
+#define HM053_BUDGET (128ull<<20)
 #define HM053_MAX_ENTRY (32ull<<20)
 extern int h053privateReset(hakios_metal_texture*,hakios_metal_device*);
 __attribute__((visibility("default"))) int hackios053_private_pool_metrics(uint64_t*,unsigned,unsigned);

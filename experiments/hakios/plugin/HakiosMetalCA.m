@@ -6412,16 +6412,15 @@ HM_REFUSES_OUT_LOUD
 		return nil;
 	}
 	{
-		/* boot-arg metal_defer=1: this queue's command buffers recorded by a thread of hakios-metal's own (deferred
-		 * recording), so that the window server's render thread does not wait for each draw's encoding (some 40 us a
-		 * draw on the phone, 2 November) */
+		/* Parallel deferred recording is enabled by default (commit drains syncOne before kernel submit
+		 * so hardware fences are always valid); metal_defer=0 or /private/var/tmp/hakios-no-defer disables it. */
 		char args[1024] = "";
 		size_t size = sizeof(args) - 1;
+		const BOOL bootOff = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_defer=0") != NULL;
 
-		if ((sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_defer=1") != NULL) ||
-		    access("/private/var/tmp/hakios-defer", F_OK) == 0) {
+		if (!bootOff && access("/private/var/tmp/hakios-no-defer", F_OK) != 0) {
 			hakios_metal_queue_set_deferred(_queue, 1);
-			HM_ONCE("command buffers recorded deferred, by a thread of hakios-metal's (metal_defer=1)\n");
+			HM_ONCE("command buffers recorded deferred, by a thread of hakios-metal's (default on)\n");
 		}
 	}
 	_device = [device retain];
@@ -7499,7 +7498,8 @@ hm_binning_on(void)
 		char args[1024] = {0};
 		size_t size = sizeof(args) - 1;
 
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_gmem_binning=1") != NULL;
+		on = (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_gmem_binning=1") != NULL) ||
+		     access("/private/var/tmp/hakios-binning", F_OK) == 0;
 	}
 	return on != 0 && (hm_gmem_off() & 16) == 0;
 }

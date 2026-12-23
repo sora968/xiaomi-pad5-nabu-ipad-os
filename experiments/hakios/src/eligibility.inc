@@ -34,15 +34,13 @@ static bool eligible024(const Program& p,const RenderPass& rp,const Draw& d,cons
 }
 static uint64_t signature024(uint64_t hash,const Program&p,const RenderPass&rp,const Draw&d,const Bindings&vs,const Bindings&fs) {
     using adaptive024::mix;
+    (void)vs; (void)fs;
+    // Hash structural pass properties only — exclude animated drawArea/vertexCount/sampled-texture sizes
+    // so scrolling animations (App Library / Widgets) do not wipe adaptive024 history on every frame.
     hash=mix(hash,uintptr_t(p.vs.k.words));hash=mix(hash,uintptr_t(p.fs.k.words));
     hash=mix(hash,uint64_t(p.vs.k.numWords)<<32|p.fs.k.numWords);
-    hash=mix(hash,uint64_t(d.vertexCount)<<32|d.instanceCount);
     hash=mix(hash,uint32_t(d.primitive));hash=mix(hash,p.blend.enabled);
     hash=mix(hash,(rp.depth?1u:0u)|(rp.color0&&rp.color0->compressed()?2u:0u));
-    uint32_t a[4]={};if(render::drawArea(rp,d,a)){hash=mix(hash,uint64_t(a[2]-a[0]+1)<<32|(a[3]-a[1]+1));}
     hash=mix(hash,render::drawnAttachments(p,rp));
-    for(const Bindings*b:{&vs,&fs})for(const Texture*t:b->textures)if(t) {
-        hash=mix(hash,uint64_t(t->width())<<32|t->height());hash=mix(hash,uint32_t(t->format()));
-    }
     return hash?hash:1;
 }

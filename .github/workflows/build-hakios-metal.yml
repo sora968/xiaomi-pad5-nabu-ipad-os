@@ -524,6 +524,23 @@ jobs:
           run_checked([
               str(ldid_bin), "-Iorg.nabu.metal-bench", "-Hsha256", "-Cadhoc", f"-S{bench_ent}", str(bench_bin),
           ], "ldid codesign nabu-metal-bench")
+
+          # Also build & sign SpringBoard native-16:10 classic-mode fix for third-party iPad apps
+          cf_src = hak / "tools/nabu_classicfix.m"
+          cf_dylib = out / "libnabu.classicfix.dylib"
+          print(f"Building {cf_dylib}...", flush=True)
+          run_checked([
+              str(ios_bin / "ios-clang"),
+              "-x", "objective-c", "-fobjc-runtime=ios-16.5.0", "-fno-objc-arc",
+              "-O2", "-dynamiclib", "-Wall", "-Wextra", "-Wno-unused-parameter",
+              "-Wl,-no_adhoc_codesign", "-Wl,-install_name,/var/jb/usr/lib/libnabu.classicfix.dylib",
+              str(cf_src),
+              "-lobjc", "-framework", "Foundation",
+              "-o", str(cf_dylib),
+          ], "build libnabu.classicfix.dylib")
+          run_checked([
+              str(ldid_bin), "-Iorg.nabu.classicfix", "-Hsha256", "-Cadhoc", str(cf_dylib),
+          ], "ldid codesign libnabu.classicfix.dylib")
           PY
 
       - name: Upload built driver artifact
@@ -533,6 +550,7 @@ jobs:
           path: |
             out/hakios-metal-ios/libhackios001-metal.dylib
             out/hakios-metal-ios/nabu-metal-bench
+            out/hakios-metal-ios/libnabu.classicfix.dylib
             out/hakios-metal-ios/SHA256SUMS.txt
             out/hakios-metal-ios/build-manifest.json
           retention-days: 30
@@ -551,5 +569,6 @@ jobs:
           gh release upload "$TAG" --clobber \
             out/hakios-metal-ios/libhackios001-metal.dylib \
             out/hakios-metal-ios/nabu-metal-bench \
+            out/hakios-metal-ios/libnabu.classicfix.dylib \
             out/hakios-metal-ios/SHA256SUMS.txt \
             out/hakios-metal-ios/build-manifest.json
