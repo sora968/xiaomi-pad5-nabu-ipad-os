@@ -4606,10 +4606,15 @@ void CommandBuffer::closePass() {
     // Allow large full-screen passes (>= 1 Mpx, >= 2 draws) and medium passes (>= 4 draws)
     // to be evaluated by adaptive024; adaptive024 still enforces >= 1.5 ms sysmem cost and
     // >= 500 us / 12.5% GPU savings before switching from sysmem to GMEM.
+    // Skip unbinned GMEM on high-draw x high-tile 2D UI passes (e.g. 66-196 draws x 18-36 tiles)
+    // where full-pass tile replay is slower than sysmem without hardware visibility binning.
     const uint64_t passPx024 = open_->pass.color0 ? uint64_t(open_->pass.color0->width()) * open_->pass.color0->height() : 0;
     const bool enoughDraws024 = open_->draws >= 4 || (passPx024 >= 1000000ull && open_->draws >= 2);
+    const bool unbinnedHeavyUi = !(open_->options.gmemBinning || gmemBinning_) && open_->plan.samples <= 1 &&
+                                 open_->pass.depth == nullptr && open_->draws >= 64 &&
+                                 uint64_t(open_->draws) * open_->plan.tiles() >= 1100ull;
     if(open_->adaptiveTicket024)adaptive024::seal(open_->adaptiveTicket024,open_->adaptiveSignature024,open_->gmem,
-        open_->adaptiveEligible024&&!open_->goesOn&&!open_->missed&&enoughDraws024);
+        open_->adaptiveEligible024&&!open_->goesOn&&!open_->missed&&enoughDraws024&&!unbinnedHeavyUi);
     hackios_detail::close(this,profiled_.empty()?64:uint32_t(profiled_.size()-1),open_->pass,open_->draws,open_->fetches,open_->gmem);
     // A pass drawn in sysmem has its samples in memory: its resolves are the 2D engine's, after it (as the plug-in's
     // copy at -endEncoding was), each pixel's samples averaged into the resolveTexture
