@@ -841,6 +841,9 @@ extern "C" __attribute__((visibility("hidden"))) int h054privateReady(hakios_met
  if(!t||!d||t->coreOwner018!=d->coreOwner018||t->texture.use_count()!=1||t->texture->buffer().use_count()!=1||t->texture->surface())return 0;
  return h020ready020(&d->gpu->transport(),t->texture->buffer()->bo().handle(),t->texture->resourceId());
 }
+extern "C" __attribute__((visibility("hidden"))) int h053isCompressed(hakios_metal_texture* t) {
+ return (t && t->texture && t->texture->compressed()) ? 1 : 0;
+}
 extern "C" __attribute__((visibility("hidden"))) int h053privateReset(hakios_metal_texture*t,hakios_metal_device*d){
  if(!h054privateReady(t,d))return EBUSY;
  auto&bo=t->texture->buffer()->bo();int rc=d->gpu->cpuPrep(bo,2,0); // MSM_PREP_WRITE; native052 waits all BO users.
@@ -2013,7 +2016,7 @@ extern "C" void hakios_metal_aux015_finish(hakios_metal_cb* cb,const void* pass)
 }
 extern "C" uint32_t hakios_metal_aux015_hits(hakios_metal_cb* cb){return !cb->deferrer?cb->aux015Hits:0;}
 void hakios_metal_cb_commit(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, callback, context] { hakios_metal_cb_commit(cb, callback, context); });
+    if (deferring(cb)) syncOne(cb);
     if (hackiosProfileEnabled()) {
         const uint64_t committed=hackiosNowNs();const auto choice=cb->ab006;const bool mixed=cb->ab006Mixed;
         cb->cb->addCompletedHandler([committed,choice,mixed,hits=(uint64_t(cb->aux015Reasons)<<32)|cb->aux015Hits](CommandBuffer& completed) { hackiosProfileCompleted(completed,committed,choice,mixed,hits); });

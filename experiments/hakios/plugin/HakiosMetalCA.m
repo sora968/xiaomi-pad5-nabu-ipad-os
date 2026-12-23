@@ -113,6 +113,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "hakios-metal/hakios_metal.h"
@@ -161,6 +162,29 @@ hm_print(const char *fmt, ...)
 		}
 		hm_print_fd = fd;
 		(void)!write(fd, line, strlen(line));
+		/* Optional live telemetry log when /private/var/tmp/hakios-fps-log exists. */
+		if (strncmp(fmt, "fps:", 4) == 0 || strncmp(fmt, "passes:", 7) == 0) {
+			static double lastChk = -1;
+			static int logOn = 0;
+			struct timespec ts;
+			clock_gettime(CLOCK_MONOTONIC, &ts);
+			double tnow = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+			if (tnow - lastChk >= 1.0) {
+				lastChk = tnow;
+				logOn = access("/private/var/tmp/hakios-fps-log", F_OK) == 0;
+			}
+			if (logOn) {
+				int lfd = open("/private/var/tmp/hakios-ca-fps.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+				if (lfd >= 0) {
+					struct stat st;
+					if (fstat(lfd, &st) == 0 && st.st_size > 512 * 1024) {
+						(void)!ftruncate(lfd, 0);
+					}
+					(void)!write(lfd, line, strlen(line));
+					close(lfd);
+				}
+			}
+		}
 	}
 }
 
@@ -4683,8 +4707,9 @@ hm_compress_rt_ok(void)
 
 	if (on < 0) {
 		/* Enabled by default for CoreAnimation private offscreen render targets
-		 * (backdrop/blur passes); boot-arg metal_ubwc_rt=0 or metal_noubwc disables it. */
-		on = !hm_boot_arg_set("metal_ubwc_rt=0");
+		 * (backdrop/blur passes); boot-arg metal_ubwc_rt=0, metal_noubwc, or
+		 * /private/var/tmp/hakios-ubwc-rt-off disables it. */
+		on = !hm_boot_arg_set("metal_ubwc_rt=0") && access("/private/var/tmp/hakios-ubwc-rt-off", F_OK) != 0;
 	}
 	return on;
 }
@@ -4877,8 +4902,13 @@ extern void h054tagPrivate(hakios_metal_texture*,hakios_metal_device*);
 		texture = hakios_metal_texture_new_3d(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width], (unsigned)[descriptor height],
 						      (unsigned)[descriptor depth], (unsigned)usage);
 	} else if (hm_compress(descriptor, usage)) {
-		texture = hakios_metal_texture_new_compressed(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
-							      (unsigned)[descriptor height], (unsigned)usage);
+		const BOOL pool053 = hm053eligible(descriptor, usage);
+		texture = pool053 ? hm053take(descriptor, usage, self, YES) : NULL;
+		if (texture == NULL) {
+			texture = hakios_metal_texture_new_compressed(_gpu, (unsigned)[descriptor pixelFormat], (unsigned)[descriptor width],
+								      (unsigned)[descriptor height], (unsigned)usage);
+			if (texture != NULL && pool053) h054tagPrivate(texture, _gpu);
+		}
 		if (hm_timeline_on()) {
 			hm_print("timeline: a compressed texture of %lux%lu, format %lu, usage %#lx: %s\n", (unsigned long)[descriptor width],
 				 (unsigned long)[descriptor height], (unsigned long)[descriptor pixelFormat], (unsigned long)usage,
@@ -4889,11 +4919,15 @@ extern void h054tagPrivate(hakios_metal_texture*,hakios_metal_device*);
 		if (texture == NULL) {
 			HM_ONCE("a compressed %lux%lu texture was not made (%s): one that is not is made linear instead\n", (unsigned long)[descriptor width],
 				(unsigned long)[descriptor height], hakios_metal_error());
-			texture = hakios_metal_texture_new_levels(_gpu, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
-								  (unsigned)[descriptor width], (unsigned)[descriptor height], 1, (unsigned)usage);
+			texture = pool053 ? hm053take(descriptor, usage, self, NO) : NULL;
+			if (texture == NULL) {
+				texture = hakios_metal_texture_new_levels(_gpu, (unsigned)[descriptor textureType], (unsigned)[descriptor pixelFormat],
+									  (unsigned)[descriptor width], (unsigned)[descriptor height], 1, (unsigned)usage);
+				if (texture != NULL && pool053) h054tagPrivate(texture, _gpu);
+			}
 		}
 	} else {
-		texture = hm053eligible(descriptor,usage)?hm053take(descriptor,usage,self):NULL;
+		texture = hm053eligible(descriptor,usage)?hm053take(descriptor,usage,self,NO):NULL;
 		if (memoryless) {
 			texture = hm_memoryless_take(shape[0],shape[1],shape[2],shape[3],shape[4],usage,_poolOwner018,_gpu);
 		}
@@ -6384,7 +6418,8 @@ HM_REFUSES_OUT_LOUD
 		char args[1024] = "";
 		size_t size = sizeof(args) - 1;
 
-		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_defer=1") != NULL) {
+		if ((sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_defer=1") != NULL) ||
+		    access("/private/var/tmp/hakios-defer", F_OK) == 0) {
 			hakios_metal_queue_set_deferred(_queue, 1);
 			HM_ONCE("command buffers recorded deferred, by a thread of hakios-metal's (metal_defer=1)\n");
 		}
@@ -7591,15 +7626,23 @@ hm_gmem_draws(void)
 static BOOL
 hm_fps_on(void)
 {
-	static int on = -1;
+	static int bootOn = -1;
+	static double lastChk = -1;
+	static int fileOn = 0;
 
-	if (on < 0) {
+	if (bootOn < 0) {
 		char args[1024] = {0};
 		size_t size = sizeof(args) - 1;
 
-		on = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps") != NULL;
+		bootOn = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_fps") != NULL;
 	}
-	return on != 0;
+	if (bootOn != 0) return YES;
+	const double now = hm_now();
+	if (now - lastChk >= 1.0) {
+		lastChk = now;
+		fileOn = access("/private/var/tmp/hakios-fps-log", F_OK) == 0;
+	}
+	return fileOn != 0;
 }
 
 /* one buffer done (GPU seconds, commit-to-completion seconds, what it held) or one frame presented (present set) */
@@ -7908,8 +7951,13 @@ hm_fps_note(BOOL present, double gpu, double latency, hakios_metal_cb *cb)
 
 			hakios_metal_buffer_counts(&made, &reused, &bytes);
 			hm_print("fps: ... buffers: %u made (%llu KB), %u taken again from the pool; memoryless textures: %u new, %u over kept memory, "
-				 "%u given up and kept, %u freed\n", made, bytes >> 10, reused, hm_memoryless_stat.made, hm_memoryless_stat.again,
-				 hm_memoryless_stat.kept, hm_memoryless_stat.freed);
+				 "%u given up and kept, %u freed; private pool: %llu hits / %llu made (%llu KB kept, %llu evict)\n",
+				 made, bytes >> 10, reused, hm_memoryless_stat.made, hm_memoryless_stat.again,
+				 hm_memoryless_stat.kept, hm_memoryless_stat.freed,
+				 (unsigned long long)__atomic_load_n(&hm053hits, __ATOMIC_RELAXED),
+				 (unsigned long long)__atomic_load_n(&hm053made, __ATOMIC_RELAXED),
+				 (unsigned long long)(hm053bytes >> 10),
+				 (unsigned long long)hm053evict);
 			memset(&hm_memoryless_stat, 0, sizeof(hm_memoryless_stat));
 			if (hm_paths_stat.cut + hm_paths_stat.left + hm_paths_stat.asIs + hm_paths_stat.fills != 0) {
 				hm_print("fps: ... paths: %u path_blit/path_clear cut to %u rectangles, %u left out, %u as they came; the whole mask marked "

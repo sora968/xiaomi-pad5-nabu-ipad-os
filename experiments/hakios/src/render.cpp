@@ -3633,7 +3633,6 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
                             const render::Options& requestedOptions, Aux015* proof) {
     const int adaptiveMode024=adaptive024::mode();
     render::Options options=requestedOptions;
-    if(adaptiveMode024)options.gmem=true;
     if (status_ > kEnqueued) {
         return fail("draw after commit");
     }
@@ -3700,6 +3699,14 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
     if (!tablePiece053(&table, &why)) {
         return fail(std::string("no memory for the draw's table: ") + why);
     }
+    // Only promote options.gmem under adaptive024 for eligible passes, depth/LRZ passes, or MSAA passes.
+    // Leaving ineligible passes (e.g. CoreAnimation fbRead frosted-glass blur / multi-MRT passes) at
+    // requestedOptions.gmem prevents leaking them into unbinned GMEM (1/4-rate fbRead) or dual-recording.
+    const bool eligibleAdaptive024 = !adaptiveMode024 || eligible024(program, pass, d, *vsb, *fsb);
+    if (adaptiveMode024 &&
+        (eligibleAdaptive024 || adaptiveMode024 >= 2 || pass.depth != nullptr || (pass.color0 != nullptr && pass.color0->samples() > 1))) {
+        options.gmem = true;
+    }
     // A draw into the open pass's attachments joins it: no batch start, no pass begin and no tail of its own, which a
     // pass per draw spent on every draw (the CCU flush and the cache flush waited for, each time). It joins when the
     // attachments are the same textures, it asks for no Clear (a Clear begins a pass), and the options are the same.
@@ -3721,7 +3728,6 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
     // GMEM is decided as a pass opens, before its first draw is encoded (a draw in a tile is encoded for the tile:
     // encodeInPass). A draw a tile cannot replay ends a GMEM pass and opens a sysmem one of its own.
     std::string gmemWhy;
-    const bool eligibleAdaptive024 = !adaptiveMode024 || eligible024(program,pass,d,*vsb,*fsb);
     const bool tileable = options.gmem && (gmem_ || adaptiveMode024) && render::gmemDrawOk(program, pass, d, *vsb, *fsb, &gmemWhy);
     if(adaptiveMode024 && joins && open_->adaptiveTicket024 && !eligibleAdaptive024)open_->adaptiveEligible024=false;
     // (a draw into an attachment the pass's like did not touch, which has no bin: the tiles end before it, as before a
