@@ -1,7 +1,7 @@
 // Capability gates, with no application name, fixed size, URL or layer identity.
 static bool eligible024ColorFmt(PixelFormat fmt) {
-    return fmt == PixelFormat::kBGRA8Unorm || fmt == PixelFormat::kBGRA8Unorm_sRGB ||
-           fmt == PixelFormat::kRGBA8Unorm || fmt == PixelFormat::kRGBA8Unorm_sRGB;
+    return fmt == PixelFormat::kBGRA8Unorm || fmt == PixelFormat::kBGRA8UnormSrgb ||
+           fmt == PixelFormat::kRGBA8Unorm || fmt == PixelFormat::kRGBA8UnormSrgb;
 }
 static bool eligible024(const Program& p,const RenderPass& rp,const Draw& d,const Bindings& vs,const Bindings& fs) {
     if(!rp.color0||rp.stencil||d.indirect||d.visibilityMode||d.visibility||
