@@ -350,7 +350,7 @@ jobs:
           cxx_flags = [
               str(ios_bin / "ios-clang++"),
               "-std=c++17", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
-              "-DHAKIOS_METAL_MESA", f'-DHAKIOS_METAL_CACHE_BUILD="{cache_build}"',
+              "-DHAKIOS_METAL_MESA", "-DHACKIOS001_A640_GRAPHICS", f'-DHAKIOS_METAL_CACHE_BUILD="{cache_build}"',
               *common_inc, *mesa_defs, *mesa_inc,
           ]
 
