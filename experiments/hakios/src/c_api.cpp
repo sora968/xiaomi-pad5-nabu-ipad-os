@@ -9,6 +9,8 @@
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #endif
 
 #include <cstdio>
@@ -95,26 +97,33 @@ public:
     }
     void post(std::shared_ptr<std::atomic<int>> pending, std::function<void()> f) {
         reapRetired();
-        pending->fetch_add(1);
+        pending->fetch_add(1, std::memory_order_relaxed);
+        bool wake = false;
         {
             std::lock_guard<std::mutex> g(m_);
+            wake = q_.empty() && !busy_;
             q_.push_back(Job{std::move(pending), std::move(f)});
         }
-        more_.notify_one();
+        if (wake) more_.notify_one();
     }
     // until the jobs posted for one command buffer are done
     void drain(std::atomic<int>* pending) {
-        if (pending->load() == 0 || inWorker()) return;
+        if (pending->load(std::memory_order_acquire) == 0 || inWorker()) return;
         reapRetired();
         std::unique_lock<std::mutex> g(m_);
-        done_.wait(g, [&] { return pending->load() == 0; });
+        ++waiters_;
+        done_.wait(g, [&] { return pending->load(std::memory_order_acquire) == 0; });
+        --waiters_;
     }
     // until every job is done (before the caller records something itself)
     void drainAll() {
         if (inWorker()) return;
         reapRetired();
         std::unique_lock<std::mutex> g(m_);
+        if (q_.empty() && !busy_) return;
+        ++waiters_;
         done_.wait(g, [&] { return q_.empty() && !busy_; });
+        --waiters_;
     }
     static bool inWorker() { return worker_; }
     // hand a Deferrer reference that would otherwise be dropped on its own worker thread to a graveyard, let go later
@@ -134,6 +143,11 @@ private:
     struct Job { std::shared_ptr<std::atomic<int>> pending; std::function<void()> f; };
     void run() {
         worker_ = true;
+#if defined(__APPLE__)
+        // Match backboardd/CoreAnimation interactive QoS so XNU places deferred
+        // PM4 recording on performance cores and never priority-inverts on commit.
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         std::unique_lock<std::mutex> g(m_);
         for (;;) {
             more_.wait(g, [this] { return quit_ || !q_.empty(); });
@@ -144,14 +158,17 @@ private:
             g.unlock();
             j.f();
             g.lock();
-            j.pending->fetch_sub(1);
+            const int rem = j.pending->fetch_sub(1, std::memory_order_release) - 1;
             busy_ = false;
-            done_.notify_all();
+            if (waiters_ > 0 && (rem == 0 || q_.empty())) {
+                done_.notify_all();
+            }
         }
     }
     std::mutex m_;
     std::condition_variable more_, done_;
     std::deque<Job> q_;
+    int waiters_ = 0;
     bool busy_ = false, quit_ = false;
     static thread_local bool worker_;
     std::thread thread_;   // last: started once the members above exist
