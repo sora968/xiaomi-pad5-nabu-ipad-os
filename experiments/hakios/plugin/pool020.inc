@@ -1,8 +1,8 @@
 /* 018: replayable pool decisions. Baseline is unchanged; the experiment protects only
  * an older 1836x576 WebKit texture when one other eviction suffices within both budgets.
  * Pool mutex serializes the ledger; IO, tracing and texture destruction run after unlock. */
-#define HM_MEMORYLESS_KEEP (192u<<20)
-#define HM_MEMORYLESS_SLOTS 64
+#define HM_MEMORYLESS_KEEP (64u<<20)
+#define HM_MEMORYLESS_SLOTS 24
 struct hm_memoryless {
  hakios_metal_texture *texture; unsigned type,format,width,height,levels; MTLTextureUsage usage;
  uint64_t bytes,given,owner,phys,rid; BOOL rescued;
