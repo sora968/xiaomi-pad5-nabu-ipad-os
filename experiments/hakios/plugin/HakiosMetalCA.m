@@ -6412,15 +6412,16 @@ HM_REFUSES_OUT_LOUD
 		return nil;
 	}
 	{
-		/* Parallel deferred recording is enabled by default (commit drains syncOne before kernel submit
-		 * so hardware fences are always valid); metal_defer=0 or /private/var/tmp/hakios-no-defer disables it. */
+		/* Parallel deferred recording is opt-in (metal_defer=1 or /private/var/tmp/hakios-defer);
+		 * kept off by default to avoid background recording thread deadlocks during sleep/wake. */
 		char args[1024] = "";
 		size_t size = sizeof(args) - 1;
-		const BOOL bootOff = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_defer=0") != NULL;
+		const BOOL bootOn = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_defer=1") != NULL;
 
-		if (!bootOff && access("/private/var/tmp/hakios-no-defer", F_OK) != 0) {
+		if ((bootOn || access("/private/var/tmp/hakios-defer", F_OK) == 0) &&
+		    access("/private/var/tmp/hakios-no-defer", F_OK) != 0) {
 			hakios_metal_queue_set_deferred(_queue, 1);
-			HM_ONCE("command buffers recorded deferred, by a thread of hakios-metal's (default on)\n");
+			HM_ONCE("command buffers recorded deferred, by a thread of hakios-metal's (opt-in)\n");
 		}
 	}
 	_device = [device retain];

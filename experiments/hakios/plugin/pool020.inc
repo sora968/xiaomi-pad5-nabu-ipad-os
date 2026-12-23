@@ -1,8 +1,8 @@
 /* 018: replayable pool decisions. Baseline is unchanged; the experiment protects only
  * an older 1836x576 WebKit texture when one other eviction suffices within both budgets.
  * Pool mutex serializes the ledger; IO, tracing and texture destruction run after unlock. */
-#define HM_MEMORYLESS_KEEP (96u<<20)
-#define HM_MEMORYLESS_SLOTS 24
+#define HM_MEMORYLESS_KEEP (192u<<20)
+#define HM_MEMORYLESS_SLOTS 64
 struct hm_memoryless {
  hakios_metal_texture *texture; unsigned type,format,width,height,levels; MTLTextureUsage usage;
  uint64_t bytes,given,owner,phys,rid; BOOL rescued;
@@ -17,7 +17,7 @@ __attribute__((visibility("hidden"))) extern uint64_t h018state(void);
 __attribute__((visibility("hidden"))) extern void h018mark(uint64_t,unsigned,uint64_t,uint64_t);
 #include "elastic020.inc"
 struct hm018row {uint64_t seq,tm,st,used,phys;unsigned ev,reason,slot,count;struct hm_memoryless k;};
-struct hm018batch {struct hm018row e[80];hakios_metal_texture *release[48];unsigned n,nr;uint64_t st;struct hm019node*dead;uint64_t sample[16],token,ticket;unsigned probe;};
+struct hm018batch {struct hm018row e[80];hakios_metal_texture *release[72];unsigned n,nr;uint64_t st;struct hm019node*dead;uint64_t sample[16],token,ticket;unsigned probe;};
 static uint64_t hm018seq,hm018state;
 static void hm018record(struct hm018batch*b,unsigned ev,unsigned reason,unsigned slot,struct hm_memoryless k){
  if(!b->st||(uint32_t)b->st>2||b->n>=80)return;
@@ -38,7 +38,7 @@ static void hm018sync(struct hm018batch*b){
  b->dead=NULL;b->token=0;b->probe=0;b->ticket=0;b->st=h018state();if(hm019on(b->st))hm019watch();hm019sync(b->st,&b->dead);if(hm018state==b->st)return;
  /* A rescued entry never silently becomes an ordinary entry on window expiry. */
  for(unsigned i=0;i<HM_MEMORYLESS_SLOTS;i++){struct hm_memoryless*k=&hm_memoryless_kept[i];
-  if(k->texture&&k->rescued){hm018phys-=k->phys;hm_memoryless_bytes-=k->bytes;if(b->nr<48)b->release[b->nr++]=k->texture;k->texture=NULL;}}
+  if(k->texture&&k->rescued){hm018phys-=k->phys;hm_memoryless_bytes-=k->bytes;if(b->nr<72)b->release[b->nr++]=k->texture;k->texture=NULL;}}
  hm018state=b->st;hm018seq=0;if(!b->st||(uint32_t)b->st>2)return;
  hm018record(b,1,0,255,(struct hm_memoryless){0});
  for(unsigned i=0;i<HM_MEMORYLESS_SLOTS;i++)if(hm_memoryless_kept[i].texture)hm018record(b,2,0,i,hm_memoryless_kept[i]);
@@ -90,8 +90,8 @@ static void hm_memoryless_give(hakios_metal_texture*t,unsigned type,unsigned for
    if(peers<=2&&alt->owner==owner&&hm_memoryless_bytes-alt->bytes+bytes<=HM_MEMORYLESS_KEEP&&
       hm018phys-alt->phys+in.phys<=HM_MEMORYLESS_KEEP){
      vict->rescued=YES;hm018record(&b,9,reason,(unsigned)old,*vict);old=alternative;vict=alt;reason|=4;}}
-  uint64_t before019=hm019growth;if((reason==1||hm020on(b.st))&&hm019on(b.st))hm019spill(*vict,in,device,&b.dead);struct hm_memoryless ev=*vict;hm_memoryless_bytes-=ev.bytes;hm018phys-=ev.phys;if(before019==hm019growth){hm020remember(ev,((reason&1)?1:0)|((reason&(2|32))?2:0),device);if(b.nr<48)b.release[b.nr++]=ev.texture;}vict->texture=NULL;hm018record(&b,6,reason,(unsigned)old,ev);
+  uint64_t before019=hm019growth;if((reason==1||hm020on(b.st))&&hm019on(b.st))hm019spill(*vict,in,device,&b.dead);struct hm_memoryless ev=*vict;hm_memoryless_bytes-=ev.bytes;hm018phys-=ev.phys;if(before019==hm019growth){hm020remember(ev,((reason&1)?1:0)|((reason&(2|32))?2:0),device);if(b.nr<72)b.release[b.nr++]=ev.texture;}vict->texture=NULL;hm018record(&b,6,reason,(unsigned)old,ev);
  }
- if(t){hm_memoryless_stat.freed++;hm018record(&b,8,0,255,in);if(b.nr<48)b.release[b.nr++]=t;}else hm_memoryless_stat.kept++;
+ if(t){hm_memoryless_stat.freed++;hm018record(&b,8,0,255,in);if(b.nr<72)b.release[b.nr++]=t;}else hm_memoryless_stat.kept++;
  hm019sample(&b);pthread_mutex_unlock(&hm_memoryless_lock);hm018finish(&b);
 }
