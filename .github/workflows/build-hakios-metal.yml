@@ -485,16 +485,17 @@ jobs:
           print(json.dumps(manifest, indent=2), flush=True)
 
           # Also build & sign real-device Adreno 640 benchmark + bindfs swap helper
-          bench_src = hak / "tools/nabu_metal_bench.m"
+          bench_src = hak / "tools/nabu_metal_bench.mm"
           bench_bin = out / "nabu-metal-bench"
           print(f"Building {bench_bin}...", flush=True)
           run_checked([
-              str(ios_bin / "ios-clang"),
-              "-x", "objective-c", "-fobjc-runtime=ios-16.5.0", "-fno-objc-arc",
+              str(ios_bin / "ios-clang++"),
+              "-x", "objective-c++", "-std=c++17", "-fobjc-runtime=ios-16.5.0", "-fno-objc-arc",
               "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-deprecated-declarations",
               "-Wl,-no_adhoc_codesign",
+              "-I" + str(hak / "include"), "-I" + str(hak / "tests"),
               str(bench_src),
-              "-lobjc", "-framework", "Foundation", "-framework", "Metal", "-framework", "IOKit",
+              "-lc++", "-lobjc", "-framework", "Foundation", "-framework", "Metal", "-framework", "IOKit",
               "-o", str(bench_bin),
           ], "build nabu-metal-bench")
           bench_ent = out / "bench-entitlements.plist"
