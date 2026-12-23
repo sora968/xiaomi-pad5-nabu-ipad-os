@@ -38,8 +38,8 @@ std::map<uint64_t, std::weak_ptr<Buffer>> gByAddress;   // by gpuAddress, every 
 // and slabs without kernel kgsl alloc/IOMMU-map stalls. Strictly capped at 96 MiB and drained
 // on system memory pressure and Gpu destruction.
 struct GpuBoPoolState {
-    static constexpr uint64_t kMaxEntry = 32ull << 20;
-    static constexpr uint64_t kMaxBytes = 96ull << 20;
+    static constexpr uint64_t kMaxEntry = 40ull << 20;
+    static constexpr uint64_t kMaxBytes = 160ull << 20;
     std::mutex lock;
     std::map<std::pair<const Gpu*, uint64_t>, std::vector<std::unique_ptr<Bo>>> buckets;
     uint64_t bytes = 0;
@@ -52,9 +52,15 @@ GpuBoPoolState& gpuBoPool() {
 }
 
 uint64_t boSizeClass(uint64_t req) {
-    uint64_t c = 4096;
-    while (c < req) c <<= 1;
-    return c;
+    if (req <= (4ull << 20)) {
+        uint64_t c = 4096;
+        while (c < req) c <<= 1;
+        return c;
+    }
+    // Above 4 MiB, use 2 MiB increments so 16.06 MiB 1600x2560 UBWC targets allocate
+    // 18 MiB instead of doubling to 32 MiB, and 32+ MiB RGBA16F targets fit in pool.
+    constexpr uint64_t kStep = 2ull << 20;
+    return (req + kStep - 1) & ~(kStep - 1);
 }
 
 void gpuBoPoolWatchPressure() {
@@ -105,7 +111,7 @@ std::unique_ptr<Bo> gpuBoPoolTake(const Gpu* gpu, uint64_t cap) {
 void gpuBoPoolGive(const Gpu* gpu, std::unique_ptr<Bo> bo) {
     if (!gpu || !bo || bo->cpu() == nullptr) return;
     const uint64_t cap = bo->size();
-    if (cap < 4096 || cap > GpuBoPoolState::kMaxEntry || (cap & (cap - 1)) != 0) return;
+    if (cap < 4096 || cap > GpuBoPoolState::kMaxEntry || cap != boSizeClass(cap)) return;
     auto& p = gpuBoPool();
     std::lock_guard<std::mutex> g(p.lock);
     if (p.pressureBlocked || p.bytes + cap > GpuBoPoolState::kMaxBytes) return;
