@@ -1904,11 +1904,65 @@ struct DrawCopy {
         fsTextures.take(fst, fstn);
         fsSamplers.take(fss, fssn);
     }
+    void clearForPool() {
+        program = hakios_metal_program{};
+        pass = PassCopy{};
+        viewport.reset();
+        scissor.reset();
+        vs.copies.clear();
+        vs.ptrs.clear();
+        vs.given = false;
+        fs.copies.clear();
+        fs.ptrs.clear();
+        fs.given = false;
+        vsOffsets.clear();
+        fsOffsets.clear();
+        vsOffsetsGiven = nullptr;
+        fsOffsetsGiven = nullptr;
+        fsTextures.copies.clear();
+        fsTextures.ptrs.clear();
+        fsTextures.given = false;
+        fsSamplers.copies.clear();
+        fsSamplers.ptrs.clear();
+        fsSamplers.given = false;
+        index = hakios_metal_buffer{};
+    }
     const hakios_metal_viewport* vp() const { return viewport ? &*viewport : nullptr; }
     const hakios_metal_scissor* sc() const { return scissor ? &*scissor : nullptr; }
     const uint64_t* vso() const { return ptrOf(vsOffsets, vsOffsetsGiven); }
     const uint64_t* fso() const { return ptrOf(fsOffsets, fsOffsetsGiven); }
 };
+
+struct DrawCopyPool {
+    std::mutex lock;
+    std::vector<DrawCopy*> freeList;
+};
+DrawCopyPool& drawCopyPool() {
+    static DrawCopyPool* p = new DrawCopyPool;
+    return *p;
+}
+std::shared_ptr<DrawCopy> acquireDrawCopy() {
+    DrawCopy* raw = nullptr;
+    {
+        auto& pool = drawCopyPool();
+        std::lock_guard<std::mutex> g(pool.lock);
+        if (!pool.freeList.empty()) {
+            raw = pool.freeList.back();
+            pool.freeList.pop_back();
+        }
+    }
+    if (raw == nullptr) raw = new DrawCopy();
+    return std::shared_ptr<DrawCopy>(raw, [](DrawCopy* c) {
+        c->clearForPool();
+        auto& pool = drawCopyPool();
+        std::lock_guard<std::mutex> g(pool.lock);
+        if (pool.freeList.size() < 64) {
+            pool.freeList.push_back(c);
+        } else {
+            delete c;
+        }
+    });
+}
 }  // namespace
 
 int hakios_metal_cb_draw2(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios_metal_render_pass* pass,
@@ -1918,7 +1972,7 @@ int hakios_metal_cb_draw2(hakios_metal_cb* cb, hakios_metal_program* p, const st
                           hakios_metal_texture* const* fsTextures, unsigned fsTextureCount, hakios_metal_sampler* const* fsSamplers,
                           unsigned fsSamplerCount) {
     if (deferring(cb)) {
-        auto c = std::make_shared<DrawCopy>();
+        auto c = acquireDrawCopy();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         cb->deferrer->post(cb->pending, [=] {
             refusedThere(cb, hakios_metal_cb_draw2(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
@@ -1938,7 +1992,7 @@ int hakios_metal_cb_draw3(hakios_metal_cb* cb, hakios_metal_program* p, const st
                           hakios_metal_texture* const* fsTextures, unsigned fsTextureCount, hakios_metal_sampler* const* fsSamplers,
                           unsigned fsSamplerCount) {
     if (deferring(cb)) {
-        auto c = std::make_shared<DrawCopy>();
+        auto c = acquireDrawCopy();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         cb->deferrer->post(cb->pending, [=] {
             refusedThere(cb, hakios_metal_cb_draw3(cb, &c->program, c->pass.get(), c->vp(), c->sc(), primitive, vertexStart, vertexCount, instanceCount,
@@ -1965,7 +2019,7 @@ int hakios_metal_cb_draw_indexed(hakios_metal_cb* cb, hakios_metal_program* p, c
         return -1;
     }
     if (deferring(cb)) {
-        auto c = std::make_shared<DrawCopy>();
+        auto c = acquireDrawCopy();
         c->take(p, pass, viewport, scissor, vsBuffers, vsOffsets, vsCount, fsBuffers, fsOffsets, fsCount, fsTextures, fsTextureCount, fsSamplers, fsSamplerCount);
         c->index = *indexBuffer;
         cb->deferrer->post(cb->pending, [=] {
@@ -2016,7 +2070,7 @@ extern "C" void hakios_metal_aux015_finish(hakios_metal_cb* cb,const void* pass)
 }
 extern "C" uint32_t hakios_metal_aux015_hits(hakios_metal_cb* cb){return !cb->deferrer?cb->aux015Hits:0;}
 void hakios_metal_cb_commit(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
-    if (deferring(cb)) syncOne(cb);
+    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, callback, context] { hakios_metal_cb_commit(cb, callback, context); });
     if (hackiosProfileEnabled()) {
         const uint64_t committed=hackiosNowNs();const auto choice=cb->ab006;const bool mixed=cb->ab006Mixed;
         cb->cb->addCompletedHandler([committed,choice,mixed,hits=(uint64_t(cb->aux015Reasons)<<32)|cb->aux015Hits](CommandBuffer& completed) { hackiosProfileCompleted(completed,committed,choice,mixed,hits); });

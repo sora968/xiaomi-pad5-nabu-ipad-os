@@ -681,6 +681,7 @@ void CommandBuffer::finish(Status s, bool recycle) {
 
 bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& to, uint64_t toOffset, uint64_t length) {
     closePass();
+    flushDeferredCache();
     if (status_ > kEnqueued) {
         return fail("copy after commit");
     }
@@ -722,6 +723,7 @@ bool CommandBuffer::copy(const Buffer& from, uint64_t fromOffset, const Buffer& 
 
 bool CommandBuffer::fill(const Buffer& b, uint64_t offset, uint64_t length, uint8_t value) {
     closePass();
+    flushDeferredCache();
     if (status_ > kEnqueued) {
         return fail("fill after commit");
     }
@@ -875,6 +877,7 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
         return;
     }
     cb->closePass();   // the last pass's tail
+    cb->flushDeferredCache();
     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
     cb->stream_.waitMemWrites();
     cb->stream_.waitForIdle();

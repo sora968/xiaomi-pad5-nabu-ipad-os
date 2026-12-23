@@ -2319,6 +2319,12 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
 
 void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& o) { passTail(stream, table, o, pass.depth != nullptr); }
 
+void encodeCacheFlush(pm4::Stream& stream, uint64_t table, bool timestampBit) {
+    const uint64_t ts = table + kTableTimestampsAt;
+    eventTimestamp(stream, CACHE_FLUSH_TS, ts + 4, 2, timestampBit);
+    waitForWordAtLeast(stream, ts + 4, 2);
+}
+
 namespace {
 uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 uint32_t divUp(uint32_t v, uint32_t d) { return (v + d - 1) / d; }
@@ -4159,6 +4165,9 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
     if(open_->adaptiveTicket024)open_->adaptiveSignature024=signature024(open_->adaptiveSignature024,program,pass,d,*vsb,*fsb);
     open_->lastFetched = program.fs.fbRead != 0;
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
+    if (program.ssboWrites != 0 || program.vs.k.numIbos != 0 || program.fs.k.numIbos != 0) {
+        open_->hasStorageWrites = true;
+    }
     open_->draws++;
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
     // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)
@@ -4370,7 +4379,9 @@ bool CommandBuffer::append(CommandBuffer& other) {
         return fail(other.error_);
     }
     closePass();         // each pass ends in its own stream: nothing of this one's continues into the other's
+    flushDeferredCache();
     other.closePass();
+    other.flushDeferredCache();
     batchInitialized_ = false;
     appendStream(stream_, other.stream_);
     other.stream_ = pm4::Stream{};
@@ -4523,11 +4534,28 @@ void CommandBuffer::closePass() {
         }
     }
     pm4::Stream tail;
-    render::encodeEnd(tail, open_->pass, open_->table, open_->options);
+    render::Options endOpts = open_->options;
+    // Skip redundant LRZ flush when no depth/LRZ buffer was used in this pass.
+    if (open_->pass.depth == nullptr && !open_->lrzActive) {
+        endOpts.tailLrzFlush = false;
+    }
+    // Defer the full UCHE CACHE_FLUSH_TS + CP_WAIT_MEM_GTE round-trip to command-buffer end
+    // (or before a CPU-visible copy/compute dispatch) when this render pass had no SSBO/IBO writes:
+    // PC_CCU_FLUSH_COLOR_TS + next-pass CACHE_INVALIDATE already maintain render-to-render coherency.
+    if (!open_->hasStorageWrites && endOpts.tailCacheFlush) {
+        endOpts.tailCacheFlush = false;
+        pendingCacheFlushTable_ = open_->table;
+        pendingCacheFlushTsBit_ = open_->options.tailTimestampBit;
+    } else if (endOpts.tailCacheFlush) {
+        pendingCacheFlushTable_ = 0;
+    }
+    render::encodeEnd(tail, open_->pass, open_->table, endOpts);
     appendStream(stream_, tail);
     stampEnd();
+    // Require >= 8 draws before adaptive024 learns GMEM: 1-7 draw passes pay 18-tile
+    // load/store overhead with no overdraw savings (preventing 3-draw GMEM latency spikes).
     if(open_->adaptiveTicket024)adaptive024::seal(open_->adaptiveTicket024,open_->adaptiveSignature024,open_->gmem,
-        open_->adaptiveEligible024&&!open_->goesOn&&!open_->missed);
+        open_->adaptiveEligible024&&!open_->goesOn&&!open_->missed&&open_->draws>=8);
     hackios_detail::close(this,profiled_.empty()?64:uint32_t(profiled_.size()-1),open_->pass,open_->draws,open_->fetches,open_->gmem);
     // A pass drawn in sysmem has its samples in memory: its resolves are the 2D engine's, after it (as the plug-in's
     // copy at -endEncoding was), each pixel's samples averaged into the resolveTexture
@@ -4540,6 +4568,14 @@ void CommandBuffer::closePass() {
         const uint32_t w = a.texture->level(a.level).width, h = a.texture->level(a.level).height;
         if (!blit(*a.texture, a.level, render::BlitRect{0, 0, w, h}, *a.resolve, a.resolveLevel, render::BlitRect{0, 0, w, h}, false)) return;
     }
+}
+
+void CommandBuffer::flushDeferredCache() {
+    if (pendingCacheFlushTable_ == 0) return;
+    pm4::Stream flush;
+    render::encodeCacheFlush(flush, pendingCacheFlushTable_, pendingCacheFlushTsBit_);
+    appendStream(stream_, flush);
+    pendingCacheFlushTable_ = 0;
 }
 
 /*
