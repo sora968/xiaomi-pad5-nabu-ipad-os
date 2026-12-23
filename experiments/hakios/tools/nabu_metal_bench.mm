@@ -100,6 +100,10 @@ struct Api {
     decltype(&hakios_metal_cb_error) cb_error;
     decltype(&hakios_metal_cb_gpu_nanoseconds) cb_gpu_nanoseconds;
     decltype(&hakios_metal_cb_gmem_counts) cb_gmem_counts;
+    decltype(&hakios_metal_cb_set_gmem_binning) cb_set_gmem_binning;
+    decltype(&hakios_metal_cb_binned_passes) cb_binned_passes;
+    decltype(&hakios_metal_cb_set_gmem) cb_set_gmem;
+    int (*ubwc_reset_probe)(hakios_metal_texture *, hakios_metal_device *);
 };
 
 template <typename T>
@@ -148,6 +152,25 @@ static bool load_api(void *h, Api &a) {
            load_sym(h, "hakios_metal_cb_error", a.cb_error) &&
            load_sym(h, "hakios_metal_cb_gpu_nanoseconds", a.cb_gpu_nanoseconds) &&
            load_sym(h, "hakios_metal_cb_gmem_counts", a.cb_gmem_counts);
+    // Optional newer diagnostic symbols (safe with older dylibs too)
+}
+
+static void load_optional_api(void *h, Api &a) {
+    a.cb_set_gmem_binning = reinterpret_cast<decltype(a.cb_set_gmem_binning)>(dlsym(h, "hakios_metal_cb_set_gmem_binning"));
+    a.cb_binned_passes = reinterpret_cast<decltype(a.cb_binned_passes)>(dlsym(h, "hakios_metal_cb_binned_passes"));
+    a.cb_set_gmem = reinterpret_cast<decltype(a.cb_set_gmem)>(dlsym(h, "hakios_metal_cb_set_gmem"));
+    a.ubwc_reset_probe = reinterpret_cast<decltype(a.ubwc_reset_probe)>(dlsym(h, "hackios053_ubwc_reset_probe"));
+}
+
+static void fill_rect_quad(Vertex *v, float x0, float y0, float x1, float y1, float z, float r, float g, float b, float a) {
+    const float xy[6][2] = {
+        {x0, y0}, {x1, y0}, {x0, y1},
+        {x0, y1}, {x1, y0}, {x1, y1},
+    };
+    for (int i = 0; i < 6; i++) {
+        v[i].pos[0] = xy[i][0]; v[i].pos[1] = xy[i][1]; v[i].pos[2] = z; v[i].pos[3] = 1.0f;
+        v[i].col[0] = r; v[i].col[1] = g; v[i].col[2] = b; v[i].col[3] = a;
+    }
 }
 
 typedef struct {
@@ -206,8 +229,8 @@ static void pacing_cb(hakios_metal_cb *cb, void *ctx) {
     dispatch_semaphore_signal((dispatch_semaphore_t)ctx);
 }
 
-static int run_bench(const char *dylib_path, int frames) {
-    printf("=== NABU METAL BENCH dylib=%s frames=%d ===\n", dylib_path, frames);
+static int run_bench(const char *dylib_path, int frames, int use_binning) {
+    printf("=== NABU METAL BENCH dylib=%s frames=%d binning=%d ===\n", dylib_path, frames, use_binning);
     fflush(stdout);
     double t0 = now_ms();
     void *h = dlopen(dylib_path, RTLD_NOW | RTLD_LOCAL);
@@ -217,6 +240,7 @@ static int run_bench(const char *dylib_path, int frames) {
     }
     Api api{};
     if (!load_api(h, api)) return 3;
+    load_optional_api(h, api);
 
     hakios_metal_device *dev = api.open();
     if (!dev) {
@@ -414,6 +438,169 @@ static int run_bench(const char *dylib_path, int frames) {
         printf("PIXEL_CHECK srgb_1600x2560 ubwc=%d BGRA=(%u,%u,%u,%u) nonzero=%d\n",
                srgb_ubwc_ok, spx[0], spx[1], spx[2], spx[3], (spx[0] | spx[1] | spx[2]) != 0);
         print_stats("srgb_16x_1600x2560", wall, gpu, frames, cpu_sum / frames);
+
+        // 3b. Real-hardware UBWC flag-only reset verification (does flag=0x00 return (0,0,0,0) or stale red?)
+        if (api.ubwc_reset_probe && texSrgbUbwc) {
+            hakios_metal_cb *cbR = api.cb_new(q);
+            hakios_metal_render_pass passR{};
+            passR.color0 = texSrgbUbwc;
+            passR.load_action = 2; passR.store_action = 1;
+            passR.clear_color[0] = 1.0; passR.clear_color[1] = 0.0; passR.clear_color[2] = 0.0; passR.clear_color[3] = 1.0;
+            uint64_t zero = 0; hakios_metal_buffer *bf = vbFront;
+            api.cb_draw(cbR, progSrgb, &passR, nullptr, nullptr, 3, 0, 6, 1, &bf, &zero, 1, nullptr, nullptr, 0);
+            api.cb_commit(cbR, nullptr, nullptr);
+            api.cb_wait(cbR);
+            api.cb_free(cbR);
+            // Check red before reset
+            hakios_metal_cb *cbB0 = api.cb_new(q);
+            api.cb_blit(cbB0, texSrgbUbwc, 0, 800, 1280, 1, 1, texSrgbRead, 0, 0, 0, 1, 1, 0);
+            api.cb_commit(cbB0, nullptr, nullptr); api.cb_wait(cbB0); api.cb_free(cbB0);
+            uint8_t beforePx[4] = {};
+            api.texture_read(texSrgbRead, 0, 0, 1, 1, beforePx, 4);
+            // Reset ONLY UBWC flag buffer (as h053privateReset does)
+            int prc = api.ubwc_reset_probe(texSrgbUbwc, dev);
+            // Read back directly (no draw/clear!)
+            hakios_metal_cb *cbB1 = api.cb_new(q);
+            api.cb_blit(cbB1, texSrgbUbwc, 0, 800, 1280, 1, 1, texSrgbRead, 0, 0, 0, 1, 1, 0);
+            api.cb_commit(cbB1, nullptr, nullptr); api.cb_wait(cbB1); api.cb_free(cbB1);
+            uint8_t afterPx[4] = {};
+            api.texture_read(texSrgbRead, 0, 0, 1, 1, afterPx, 4);
+            int isZero = (afterPx[0] == 0 && afterPx[1] == 0 && afterPx[2] == 0 && afterPx[3] == 0);
+            printf("PIXEL_CHECK ubwc_flag_only_reset rc=%d before=(%u,%u,%u,%u) after=(%u,%u,%u,%u) clean_zero=%d\n",
+                   prc, beforePx[0], beforePx[1], beforePx[2], beforePx[3],
+                   afterPx[0], afterPx[1], afterPx[2], afterPx[3], isZero);
+        }
+
+        // 3c. CoreAnimation-shaped 3-draw and 7-draw 1600x2560 UBWC passes
+        for (int nd : {3, 7}) {
+            double cpu_sum2 = 0.0;
+            unsigned gp = 0, gt = 0, bp = 0;
+            for (int f = -8; f < frames; f++) {
+                double f0 = now_ms();
+                hakios_metal_cb *cb = api.cb_new(q);
+                api.cb_set_profile(cb, 1);
+                if (api.cb_set_gmem_binning) api.cb_set_gmem_binning(cb, use_binning);
+                hakios_metal_render_pass pass{};
+                pass.color0 = texSrgb; pass.load_action = 2; pass.store_action = 1;
+                pass.clear_color[0] = 0.1; pass.clear_color[1] = 0.2; pass.clear_color[2] = 0.3; pass.clear_color[3] = 1.0;
+                uint64_t zero = 0; hakios_metal_buffer *bb = vbBlend;
+                for (int i = 0; i < nd; i++) {
+                    if (i == 1) pass.load_action = 1;
+                    api.cb_draw(cb, progSrgb, &pass, nullptr, nullptr, 3, 0, 6, 1, &bb, &zero, 1, nullptr, nullptr, 0);
+                }
+                double f_enc = now_ms() - f0;
+                api.cb_commit(cb, nullptr, nullptr); api.cb_wait(cb);
+                double dt = now_ms() - f0;
+                if (f == 0) {
+                    api.cb_gmem_counts(cb, &gp, &gt);
+                    if (api.cb_binned_passes) bp = api.cb_binned_passes(cb);
+                }
+                double g_ms = (double)api.cb_gpu_nanoseconds(cb) / 1e6;
+                api.cb_free(cb);
+                if (f >= 0) { wall[f] = dt; gpu[f] = g_ms; cpu_sum2 += f_enc * 1000.0; }
+            }
+            char lbl[48];
+            snprintf(lbl, sizeof(lbl), "ca_%ddraws_1600x2560", nd);
+            printf("GMEM_INFO %-24s gmem_passes=%u tiles=%u binned=%u\n", lbl, gp, gt, bp);
+            print_stats(lbl, wall, gpu, frames, cpu_sum2 / frames);
+        }
+
+        // 3d. 64 scattered UI-sized blended quads on 1600x2560 (tests hardware binning!)
+        {
+            const int nQuads = 64;
+            hakios_metal_buffer *vbUi = api.buffer_new(dev, sizeof(Vertex) * 6 * nQuads);
+            Vertex *uv = (Vertex *)api.buffer_contents(vbUi);
+            for (int i = 0; i < nQuads; i++) {
+                int col = i % 8, row = i / 8;
+                float cx = -0.875f + col * 0.25f;
+                float cy = -0.875f + row * 0.25f;
+                fill_rect_quad(uv + i * 6, cx - 0.06f, cy - 0.06f, cx + 0.06f, cy + 0.06f, 0.0f, 0.2f, 0.7f, 0.9f, 0.8f);
+            }
+            double cpu_sum3 = 0.0;
+            unsigned gp = 0, gt = 0, bp = 0;
+            for (int f = -8; f < frames; f++) {
+                double f0 = now_ms();
+                hakios_metal_cb *cb = api.cb_new(q);
+                api.cb_set_profile(cb, 1);
+                if (api.cb_set_gmem_binning) api.cb_set_gmem_binning(cb, use_binning);
+                hakios_metal_render_pass pass{};
+                pass.color0 = texSrgb; pass.load_action = 2; pass.store_action = 1;
+                pass.clear_color[0] = 0.0; pass.clear_color[1] = 0.0; pass.clear_color[2] = 0.0; pass.clear_color[3] = 1.0;
+                for (int i = 0; i < nQuads; i++) {
+                    if (i == 1) pass.load_action = 1;
+                    uint64_t off = (uint64_t)i * 6 * sizeof(Vertex);
+                    hakios_metal_buffer *bu = vbUi;
+                    api.cb_draw(cb, progSrgb, &pass, nullptr, nullptr, 3, 0, 6, 1, &bu, &off, 1, nullptr, nullptr, 0);
+                }
+                double f_enc = now_ms() - f0;
+                api.cb_commit(cb, nullptr, nullptr); api.cb_wait(cb);
+                double dt = now_ms() - f0;
+                if (f == 0) {
+                    api.cb_gmem_counts(cb, &gp, &gt);
+                    if (api.cb_binned_passes) bp = api.cb_binned_passes(cb);
+                }
+                double g_ms = (double)api.cb_gpu_nanoseconds(cb) / 1e6;
+                api.cb_free(cb);
+                if (f >= 0) { wall[f] = dt; gpu[f] = g_ms; cpu_sum3 += f_enc * 1000.0; }
+            }
+            // Verify 4 corners + center quads aren't dropped by hardware binning
+            int hit = 0;
+            int coords[4][2] = {{100, 160}, {1500, 160}, {100, 2400}, {1500, 2400}};
+            for (int k = 0; k < 4; k++) {
+                hakios_metal_cb *cbP = api.cb_new(q);
+                api.cb_blit(cbP, texSrgb, 0, coords[k][0], coords[k][1], 1, 1, texSrgbRead, 0, 0, 0, 1, 1, 0);
+                api.cb_commit(cbP, nullptr, nullptr); api.cb_wait(cbP); api.cb_free(cbP);
+                uint8_t px[4] = {};
+                api.texture_read(texSrgbRead, 0, 0, 1, 1, px, 4);
+                if (px[0] > 50 || px[1] > 50 || px[2] > 50) hit++;
+            }
+            printf("GMEM_INFO %-24s gmem_passes=%u tiles=%u binned=%u corner_hits=%d/4\n", "ui_64quads_1600x2560", gp, gt, bp, hit);
+            print_stats("ui_64quads_1600x2560", wall, gpu, frames, cpu_sum3 / frames);
+            api.buffer_free(vbUi);
+        }
+
+        // 3e. CoreAnimation wide-gamut RGBA16Float 7-draw 1600x2560 pass
+        hakios_metal_program *prog16f = api.program_new_bitcode(
+            tri_pos_vs_bc, sizeof(tri_pos_vs_bc),
+            tri_color_fs_bc, sizeof(tri_color_fs_bc),
+            115 /* RGBA16Float */);
+        hakios_metal_texture *tex16f = api.texture_new(dev, 2, 115, 1600, 2560, 5);
+        if (prog16f && tex16f) {
+            api.program_set_vertex_attribute(prog16f, 0, 31, 0, 0);
+            api.program_set_vertex_attribute(prog16f, 1, 31, 16, 0);
+            api.program_set_vertex_layout(prog16f, 0, sizeof(Vertex), 1, 1);
+            api.program_set_blend(prog16f, 1, 0, 0, 4, 5, 1, 5, 0xf);
+            double cpu_sum4 = 0.0;
+            unsigned gp = 0, gt = 0, bp = 0;
+            for (int f = -8; f < frames; f++) {
+                double f0 = now_ms();
+                hakios_metal_cb *cb = api.cb_new(q);
+                api.cb_set_profile(cb, 1);
+                if (api.cb_set_gmem_binning) api.cb_set_gmem_binning(cb, use_binning);
+                hakios_metal_render_pass pass{};
+                pass.color0 = tex16f; pass.load_action = 2; pass.store_action = 1;
+                pass.clear_color[0] = 0.1; pass.clear_color[1] = 0.2; pass.clear_color[2] = 0.3; pass.clear_color[3] = 1.0;
+                uint64_t zero = 0; hakios_metal_buffer *bb = vbBlend;
+                for (int i = 0; i < 7; i++) {
+                    if (i == 1) pass.load_action = 1;
+                    api.cb_draw(cb, prog16f, &pass, nullptr, nullptr, 3, 0, 6, 1, &bb, &zero, 1, nullptr, nullptr, 0);
+                }
+                double f_enc = now_ms() - f0;
+                api.cb_commit(cb, nullptr, nullptr); api.cb_wait(cb);
+                double dt = now_ms() - f0;
+                if (f == 0) {
+                    api.cb_gmem_counts(cb, &gp, &gt);
+                    if (api.cb_binned_passes) bp = api.cb_binned_passes(cb);
+                }
+                double g_ms = (double)api.cb_gpu_nanoseconds(cb) / 1e6;
+                api.cb_free(cb);
+                if (f >= 0) { wall[f] = dt; gpu[f] = g_ms; cpu_sum4 += f_enc * 1000.0; }
+            }
+            printf("GMEM_INFO %-24s gmem_passes=%u tiles=%u binned=%u\n", "rgba16f_7draws_1600x2560", gp, gt, bp);
+            print_stats("rgba16f_7draws_1600x2560", wall, gpu, frames, cpu_sum4 / frames);
+        }
+        if (tex16f) api.texture_free(tex16f);
+        if (prog16f) api.program_free(prog16f);
     }
 
     // 4. Multi-Pass / 64 Draws per Frame (4 distinct passes x 16 draws — cross-pass static skip & H022)
@@ -552,9 +739,10 @@ int main(int argc, char **argv) {
     }
     if (argc >= 3 && strcmp(argv[1], "--bench") == 0) {
         int frames = (argc >= 4) ? atoi(argv[3]) : 60;
+        int use_binning = (argc >= 5 && strcmp(argv[4], "--binning") == 0) ? 1 : 0;
         if (frames < 10) frames = 10;
         if (frames > 180) frames = 180;
-        return run_bench(argv[2], frames);
+        return run_bench(argv[2], frames, use_binning);
     }
     printf("Usage:\n"
            "  %s --bench <path/to/libhackios001-metal.dylib> [frames=60]\n"

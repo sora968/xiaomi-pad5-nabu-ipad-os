@@ -1267,6 +1267,9 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
 }
 
 void passTail(pm4::Stream& stream, uint64_t table, const Options& o, bool depth = false) {
+    if (!o.tailCcuFlush && !(depth && o.tailDepthFlush) && !o.tailLrzFlush && !o.tailRbDone && !o.tailCacheFlush) {
+        return;
+    }
     // 19. the tail: a WFI (as compute's), then what puts the colour in memory -- PC_CCU_FLUSH_COLOR_TS as a 4-word event
     // writing 1 (turnip's form, tu_cmd_buffer.cc:48-70, with a value where turnip writes a dummy) and a wait for it
     // (neither witness waits: both let the kernel's fence follow; the kernel's own fence here has no CCU flush,
@@ -4552,10 +4555,13 @@ void CommandBuffer::closePass() {
     render::encodeEnd(tail, open_->pass, open_->table, endOpts);
     appendStream(stream_, tail);
     stampEnd();
-    // Require >= 8 draws before adaptive024 learns GMEM: 1-7 draw passes pay 18-tile
-    // load/store overhead with no overdraw savings (preventing 3-draw GMEM latency spikes).
+    // Allow large full-screen passes (>= 1 Mpx, >= 2 draws) and medium passes (>= 4 draws)
+    // to be evaluated by adaptive024; adaptive024 still enforces >= 1.5 ms sysmem cost and
+    // >= 500 us / 12.5% GPU savings before switching from sysmem to GMEM.
+    const uint64_t passPx024 = open_->pass.color0 ? uint64_t(open_->pass.color0->width()) * open_->pass.color0->height() : 0;
+    const bool enoughDraws024 = open_->draws >= 4 || (passPx024 >= 1000000ull && open_->draws >= 2);
     if(open_->adaptiveTicket024)adaptive024::seal(open_->adaptiveTicket024,open_->adaptiveSignature024,open_->gmem,
-        open_->adaptiveEligible024&&!open_->goesOn&&!open_->missed&&open_->draws>=8);
+        open_->adaptiveEligible024&&!open_->goesOn&&!open_->missed&&enoughDraws024);
     hackios_detail::close(this,profiled_.empty()?64:uint32_t(profiled_.size()-1),open_->pass,open_->draws,open_->fetches,open_->gmem);
     // A pass drawn in sysmem has its samples in memory: its resolves are the 2D engine's, after it (as the plug-in's
     // copy at -endEncoding was), each pixel's samples averaged into the resolveTexture

@@ -128,7 +128,6 @@ static BOOL wb_is_brightness_value_key(NSString *key) {
     if (![key isKindOfClass:[NSString class]]) return NO;
     return [key isEqualToString:@"DisplayBrightness"] ||
            [key isEqualToString:@"DisplayBrightness2"] ||
-           [key isEqualToString:@"DisplayBrightnessAuto"] ||
            [key isEqualToString:@"Brightness"];
 }
 
@@ -191,6 +190,8 @@ static void wb_note_power_event(const char *who, NSString *key, id prop) {
     if (nowAsleep && !gSleeping) {
         gSleeping = YES;
         gLastSleepNs = now;
+        savedB = gLastAwakeBrightness;
+        hasSaved = gHasAwakeBrightness;
         transitioned = YES;
     } else if (!nowAsleep && gSleeping) {
         gSleeping = NO;

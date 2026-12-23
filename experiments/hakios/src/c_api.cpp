@@ -880,6 +880,18 @@ extern "C" __attribute__((visibility("hidden"))) int h053privateReset(hakios_met
  t->texture->buffer()->setDiscarded(false);
  d->gpu->cpuFini(bo);return 0;
 }
+extern "C" __attribute__((visibility("default"))) int hackios053_ubwc_reset_probe(hakios_metal_texture* t, hakios_metal_device* d) {
+    if (!t || !d || !t->texture || !t->texture->compressed()) return EINVAL;
+    auto& bo = t->texture->buffer()->bo();
+    int rc = d->gpu->cpuPrep(bo, 2, 0);
+    if (rc) return rc;
+    const uint64_t base = t->texture->buffer()->gpuAddress();
+    const uint64_t data = t->texture->gpuAddress();
+    const uint64_t zeroBytes = (data > base && (data - base) <= bo.size()) ? (data - base) : bo.size();
+    std::memset(bo.cpu(), 0, zeroBytes);
+    d->gpu->cpuFini(bo);
+    return 0;
+}
 extern "C" unsigned h053trackerReason(const void*,uint32_t,uint64_t);
 extern "C" __attribute__((visibility("hidden"))) unsigned h053privateReason(hakios_metal_texture*t,hakios_metal_device*d){
  if(!t||!d||t->coreOwner018!=d->coreOwner018||t->texture->surface())return 1;
