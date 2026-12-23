@@ -4285,6 +4285,7 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
         return fail("blit after commit");
     }
     closePass();   // the copy reads what the draws before it wrote: their pass's tail first
+    flushDeferredCache();
     std::string why;
     // A copy of a level onto itself. Metal leaves it to the GPU, and an Apple GPU does it -- VectorKit (MapKit's snapshot
     // service) copies its glyph textures onto themselves, in place and shifted by part of their width. The rectangle onto
@@ -4674,6 +4675,7 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
         return fail("clear after commit");
     }
     closePass();
+    flushDeferredCache();
     std::string why;
     Piece table;
     if (!tablePiece053(&table, &why)) {

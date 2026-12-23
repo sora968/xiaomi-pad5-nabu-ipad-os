@@ -162,17 +162,6 @@ static void load_optional_api(void *h, Api &a) {
     a.ubwc_reset_probe = reinterpret_cast<decltype(a.ubwc_reset_probe)>(dlsym(h, "hackios053_ubwc_reset_probe"));
 }
 
-static void fill_rect_quad(Vertex *v, float x0, float y0, float x1, float y1, float z, float r, float g, float b, float a) {
-    const float xy[6][2] = {
-        {x0, y0}, {x1, y0}, {x0, y1},
-        {x0, y1}, {x1, y0}, {x1, y1},
-    };
-    for (int i = 0; i < 6; i++) {
-        v[i].pos[0] = xy[i][0]; v[i].pos[1] = xy[i][1]; v[i].pos[2] = z; v[i].pos[3] = 1.0f;
-        v[i].col[0] = r; v[i].col[1] = g; v[i].col[2] = b; v[i].col[3] = a;
-    }
-}
-
 typedef struct {
     float pos[4];
     float col[4];
@@ -182,6 +171,17 @@ static void fill_quad(Vertex *v, float z, float r, float g, float b, float a) {
     const float xy[6][2] = {
         {-1.0f, -1.0f}, { 1.0f, -1.0f}, {-1.0f,  1.0f},
         {-1.0f,  1.0f}, { 1.0f, -1.0f}, { 1.0f,  1.0f},
+    };
+    for (int i = 0; i < 6; i++) {
+        v[i].pos[0] = xy[i][0]; v[i].pos[1] = xy[i][1]; v[i].pos[2] = z; v[i].pos[3] = 1.0f;
+        v[i].col[0] = r; v[i].col[1] = g; v[i].col[2] = b; v[i].col[3] = a;
+    }
+}
+
+static void fill_rect_quad(Vertex *v, float x0, float y0, float x1, float y1, float z, float r, float g, float b, float a) {
+    const float xy[6][2] = {
+        {x0, y0}, {x1, y0}, {x0, y1},
+        {x0, y1}, {x1, y0}, {x1, y1},
     };
     for (int i = 0; i < 6; i++) {
         v[i].pos[0] = xy[i][0]; v[i].pos[1] = xy[i][1]; v[i].pos[2] = z; v[i].pos[3] = 1.0f;
@@ -472,7 +472,9 @@ static int run_bench(const char *dylib_path, int frames, int use_binning) {
         }
 
         // 3c. CoreAnimation-shaped 3-draw and 7-draw 1600x2560 UBWC passes
-        for (int nd : {3, 7}) {
+        const int drawCounts[2] = {3, 7};
+        for (int dc = 0; dc < 2; dc++) {
+            const int nd = drawCounts[dc];
             double cpu_sum2 = 0.0;
             unsigned gp = 0, gt = 0, bp = 0;
             for (int f = -8; f < frames; f++) {
