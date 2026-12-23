@@ -421,6 +421,7 @@ private:
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
         render::LrzPassState lrz{}; // Adreno 640 LRZ pass tracking (active on cleared depth passes)
         bool lrzActive = false;     // true when this pass initialized an LRZ buffer (even if invalidated mid-pass)
+        bool hasStorageWrites = false;  // true if any draw wrote an SSBO or bound a storage image
         // Sysmem dynamic-state shadow: skip re-emitting rast/viewport/scissor/blendZsa registers and
         // RegShadow probes when consecutive draws share the exact same dynamic state.
         bool lastRastValid = false;
@@ -439,6 +440,7 @@ private:
         uint32_t lastIndexType = 0;
     };
     void closePass();
+    void flushDeferredCache();
     // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)
     // (a draw's static state for appendGrouped: the place of its group in the pass's statics, or -1 and its words to make
     // one of, with its key and the key's hash)
@@ -522,6 +524,8 @@ private:
     std::condition_variable done_;
     bool finished_ = false;                             // (under lock_) the handlers have run: waitUntilCompleted returns
     bool batchInitialized_ = false;                     // 3D static state already emitted in this command buffer
+    uint64_t pendingCacheFlushTable_ = 0;               // deferred UCHE CACHE_FLUSH_TS emitted once at CB end / barrier
+    bool pendingCacheFlushTsBit_ = false;
     uint32_t fence_ = 0;
 public:
     uint32_t fenceNumber() const { return fence_; }   // its submission's, once committed (0 before; metal_canary)

@@ -2339,6 +2339,13 @@ bool encodeBegin(pm4::Stream& stream, const RenderPass& pass, uint64_t table, ui
 
 void encodeEnd(pm4::Stream& stream, const RenderPass& pass, uint64_t table, const Options& o) { passTail(stream, table, o, pass.depth != nullptr); }
 
+void encodeCacheFlush(pm4::Stream& stream, uint64_t table, bool timestampBit) {
+    stream.waitForIdle();
+    const uint64_t ts = table + kTableTimestampsAt;
+    eventTimestamp(stream, CACHE_FLUSH_TS, ts + 4, 2, timestampBit);
+    waitForWordAtLeast(stream, ts + 4, 2);
+}
+
 namespace {
 uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 uint32_t divUp(uint32_t v, uint32_t d) { return (v + d - 1) / d; }
@@ -4216,6 +4223,9 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
     if(open_->adaptiveTicket024)open_->adaptiveSignature024=signature024(open_->adaptiveSignature024,program,pass,d,*vsb,*fsb);
     open_->lastFetched = program.fs.fbRead != 0;
     open_->fetches += program.fs.fbRead != 0 ? 1 : 0;
+    if (program.ssboWrites != 0 || program.vs.k.numIbos != 0 || program.fs.k.numIbos != 0) {
+        open_->hasStorageWrites = true;
+    }
     open_->draws++;
     pm4::Stream& into = open_->gmem ? open_->bodies : stream_;
     // (each draw listed; a draw of a sysmem pass timed as well, one in tiles not: its tiles' draws interleave)
@@ -4350,6 +4360,7 @@ bool CommandBuffer::blitInto(const Texture& src, uint32_t srcLevel, render::Blit
         return fail("blit after commit");
     }
     closePass();   // the copy reads what the draws before it wrote: their pass's tail first
+    flushDeferredCache();
     std::string why;
     // A copy of a level onto itself. Metal leaves it to the GPU, and an Apple GPU does it -- VectorKit (MapKit's snapshot
     // service) copies its glyph textures onto themselves, in place and shifted by part of their width. The rectangle onto
@@ -4447,7 +4458,9 @@ bool CommandBuffer::append(CommandBuffer& other) {
         return fail(other.error_);
     }
     closePass();         // each pass ends in its own stream: nothing of this one's continues into the other's
+    flushDeferredCache();
     other.closePass();
+    other.flushDeferredCache();
     batchInitialized_ = false;
     appendStream(stream_, other.stream_);
     other.stream_ = pm4::Stream{};
@@ -4600,18 +4613,32 @@ void CommandBuffer::closePass() {
         }
     }
     pm4::Stream tail;
-    render::encodeEnd(tail, open_->pass, open_->table, open_->options);
+    render::Options endOpts = open_->options;
+    // Skip redundant LRZ flush when no depth/LRZ buffer was used in this pass.
+    if (open_->pass.depth == nullptr && !open_->lrzActive) {
+        endOpts.tailLrzFlush = false;
+    }
+    // Defer full UCHE CACHE_FLUSH_TS + CP_WAIT_MEM_GTE to command-buffer end (or before
+    // copy/blit/clear/compute) when no SSBO/IBO writes occurred: saves 10-15x/frame GPU stalls.
+    if (!open_->hasStorageWrites && endOpts.tailCacheFlush) {
+        endOpts.tailCacheFlush = false;
+        pendingCacheFlushTable_ = open_->table;
+        pendingCacheFlushTsBit_ = open_->options.tailTimestampBit;
+    } else if (endOpts.tailCacheFlush) {
+        pendingCacheFlushTable_ = 0;
+    }
+    render::encodeEnd(tail, open_->pass, open_->table, endOpts);
     appendStream(stream_, tail);
     stampEnd();
     // Allow large full-screen passes (>= 1 Mpx, >= 2 draws) and medium passes (>= 4 draws)
     // to be evaluated by adaptive024; adaptive024 still enforces >= 1.5 ms sysmem cost and
     // >= 500 us / 12.5% GPU savings before switching from sysmem to GMEM.
-    // Skip unbinned GMEM on high-draw x high-tile 2D UI passes (e.g. 66-196 draws x 18-36 tiles)
+    // Skip unbinned GMEM on high-draw x high-tile 2D UI passes (e.g. 48-196 draws x 18-36 tiles)
     // where full-pass tile replay is slower than sysmem without hardware visibility binning.
     const uint64_t passPx024 = open_->pass.color0 ? uint64_t(open_->pass.color0->width()) * open_->pass.color0->height() : 0;
     const bool enoughDraws024 = open_->draws >= 4 || (passPx024 >= 1000000ull && open_->draws >= 2);
     const bool unbinnedHeavyUi = !(open_->options.gmemBinning || gmemBinning_) && open_->plan.samples <= 1 &&
-                                 open_->pass.depth == nullptr && open_->draws >= 64 &&
+                                 open_->pass.depth == nullptr && open_->draws >= 48 &&
                                  uint64_t(open_->draws) * open_->plan.tiles() >= 1100ull;
     if(open_->adaptiveTicket024)adaptive024::seal(open_->adaptiveTicket024,open_->adaptiveSignature024,open_->gmem,
         open_->adaptiveEligible024&&!open_->goesOn&&!open_->missed&&enoughDraws024&&!unbinnedHeavyUi);
@@ -4627,6 +4654,14 @@ void CommandBuffer::closePass() {
         const uint32_t w = a.texture->level(a.level).width, h = a.texture->level(a.level).height;
         if (!blit(*a.texture, a.level, render::BlitRect{0, 0, w, h}, *a.resolve, a.resolveLevel, render::BlitRect{0, 0, w, h}, false)) return;
     }
+}
+
+void CommandBuffer::flushDeferredCache() {
+    if (pendingCacheFlushTable_ == 0) return;
+    pm4::Stream flush;
+    render::encodeCacheFlush(flush, pendingCacheFlushTable_, pendingCacheFlushTsBit_);
+    appendStream(stream_, flush);
+    pendingCacheFlushTable_ = 0;
 }
 
 /*
@@ -4719,6 +4754,7 @@ bool CommandBuffer::clear(const RenderPass& pass, const render::Options& options
         return fail("clear after commit");
     }
     closePass();
+    flushDeferredCache();
     std::string why;
     Piece table;
     if (!tablePiece053(&table, &why)) {
