@@ -470,9 +470,9 @@ static int run_bench(const char *dylib_path, int frames) {
         hakios_metal_cb *ring[3] = {nullptr, nullptr, nullptr};
         double cpu_sum = 0.0;
         double prev = now_ms();
-        for (int f = -6; f < nPacing; f++) {
+        for (int f = -12; f < nPacing; f++) {
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-            int slot = (f + 6) % 3;
+            int slot = (f + 12) % 3;
             if (ring[slot]) {
                 api.cb_wait(ring[slot]);
                 if (f >= 3) gpu[f - 3] = (double)api.cb_gpu_nanoseconds(ring[slot]) / 1e6;
