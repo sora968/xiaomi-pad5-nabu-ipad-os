@@ -157,6 +157,7 @@ struct BoUse {
 
 // the surface buffers command.cpp's surfaceBuffer keeps past their last user for GPU, let go (before GPU itself goes)
 void forgetSurfaceBuffers(const class Gpu* gpu);
+void drainGpuBoPool(const class Gpu* gpu);
 
 class Gpu {
 public:

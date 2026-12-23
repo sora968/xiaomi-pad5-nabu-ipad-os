@@ -46,6 +46,7 @@ public:
     uint64_t gpuAddress() const { return bo_->gpuAddress(); }
     const Bo& bo() const { return *bo_; }
     Bo& bo() { return *bo_; }
+    std::unique_ptr<Bo> takeBo() { return std::move(bo_); }
     // GPU-only memory (Metal's private or memoryless storage: no processor reads or writes it, setGpuOnly) whose last
     // writer left its contents undefined -- a pass in tiles that did not store it (DontCare, or a multisample attachment
     // only resolved) -- so that a Load from it can load nothing: Metal leaves such contents undefined, and Maps' 4x
@@ -63,7 +64,7 @@ private:
     mutable std::atomic<bool> discarded_{false};
 };
 
-std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why);
+std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zeroContents = true);
 // the live Buffer whose memory holds GPU address ADDRESS, and *OFFSET its offset in it; nullptr when none does. An
 // argument buffer names a buffer member by the address it was encoded with (setBuffer:offset:atIndex:, or the
 // gpuAddress an application writes itself), and this is how the draw finds the Buffer to bind and keep.

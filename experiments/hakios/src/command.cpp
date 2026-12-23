@@ -9,6 +9,7 @@
 #include <mutex>
 #include <cstring>
 #if defined(__APPLE__)
+#include <dispatch/dispatch.h>
 #include <pthread.h>
 #endif
 
@@ -32,13 +33,96 @@ namespace {
 std::mutex gAddressLock;
 std::map<uint64_t, std::weak_ptr<Buffer>> gByAddress;   // by gpuAddress, every Buffer newBuffer made and still alive
 
-std::shared_ptr<Buffer> addressed(Buffer* raw) {
+// Universal power-of-2 kernel BO pool keyed by (Gpu*, sizeClass): recycles freed BOs across
+// changing texture dimensions (e.g., App Library spring-zoom backdrop textures), MTLBuffers,
+// and slabs without kernel kgsl alloc/IOMMU-map stalls. Strictly capped at 96 MiB and drained
+// on system memory pressure and Gpu destruction.
+struct GpuBoPoolState {
+    static constexpr uint64_t kMaxEntry = 32ull << 20;
+    static constexpr uint64_t kMaxBytes = 96ull << 20;
+    std::mutex lock;
+    std::map<std::pair<const Gpu*, uint64_t>, std::vector<std::unique_ptr<Bo>>> buckets;
+    uint64_t bytes = 0;
+    bool pressureBlocked = false;
+};
+
+GpuBoPoolState& gpuBoPool() {
+    static GpuBoPoolState* s = new GpuBoPoolState();
+    return *s;
+}
+
+uint64_t boSizeClass(uint64_t req) {
+    uint64_t c = 4096;
+    while (c < req) c <<= 1;
+    return c;
+}
+
+void gpuBoPoolWatchPressure() {
+#if defined(__APPLE__)
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_source_t src = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+            DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0));
+        if (src) {
+            dispatch_source_set_event_handler(src, ^{
+                unsigned long flags = dispatch_source_get_data(src);
+                std::vector<std::unique_ptr<Bo>> dead;
+                auto& p = gpuBoPool();
+                {
+                    std::lock_guard<std::mutex> g(p.lock);
+                    if (flags & (DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL)) {
+                        p.pressureBlocked = true;
+                        for (auto& kv : p.buckets) {
+                            for (auto& bo : kv.second) dead.push_back(std::move(bo));
+                        }
+                        p.buckets.clear();
+                        p.bytes = 0;
+                    } else if (flags & DISPATCH_MEMORYPRESSURE_NORMAL) {
+                        p.pressureBlocked = false;
+                    }
+                }
+                dead.clear();
+            });
+            dispatch_resume(src);
+        }
+    });
+#endif
+}
+
+std::unique_ptr<Bo> gpuBoPoolTake(const Gpu* gpu, uint64_t cap) {
+    auto& p = gpuBoPool();
+    std::lock_guard<std::mutex> g(p.lock);
+    auto it = p.buckets.find({gpu, cap});
+    if (it == p.buckets.end() || it->second.empty()) return nullptr;
+    auto bo = std::move(it->second.back());
+    it->second.pop_back();
+    p.bytes -= cap;
+    return bo;
+}
+
+void gpuBoPoolGive(const Gpu* gpu, std::unique_ptr<Bo> bo) {
+    if (!gpu || !bo || bo->cpu() == nullptr) return;
+    const uint64_t cap = bo->size();
+    if (cap < 4096 || cap > GpuBoPoolState::kMaxEntry || (cap & (cap - 1)) != 0) return;
+    auto& p = gpuBoPool();
+    std::lock_guard<std::mutex> g(p.lock);
+    if (p.pressureBlocked || p.bytes + cap > GpuBoPoolState::kMaxBytes) return;
+    p.bytes += cap;
+    p.buckets[{gpu, cap}].push_back(std::move(bo));
+}
+
+std::shared_ptr<Buffer> addressed(const Gpu* gpu, Buffer* raw) {
     const uint64_t at = raw->gpuAddress();
-    std::shared_ptr<Buffer> b(raw, [at](Buffer* x) {
+    std::shared_ptr<Buffer> b(raw, [gpu, at](Buffer* x) {
         {
             std::lock_guard<std::mutex> g(gAddressLock);
             auto it = gByAddress.find(at);
             if (it != gByAddress.end() && it->second.expired()) gByAddress.erase(it);
+        }
+        if (gpu != nullptr) {
+            gpuBoPoolGive(gpu, x->takeBo());
         }
         delete x;
     });
@@ -47,6 +131,26 @@ std::shared_ptr<Buffer> addressed(Buffer* raw) {
     return b;
 }
 }  // namespace
+
+void drainGpuBoPool(const Gpu* gpu) {
+    std::vector<std::unique_ptr<Bo>> dead;
+    auto& p = gpuBoPool();
+    {
+        std::lock_guard<std::mutex> g(p.lock);
+        for (auto it = p.buckets.begin(); it != p.buckets.end();) {
+            if (it->first.first == gpu) {
+                for (auto& bo : it->second) {
+                    p.bytes -= it->first.second;
+                    dead.push_back(std::move(bo));
+                }
+                it = p.buckets.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    dead.clear();
+}
 
 std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset) {
     std::lock_guard<std::mutex> g(gAddressLock);
@@ -62,16 +166,31 @@ std::shared_ptr<Buffer> bufferAt(uint64_t address, uint64_t* offset) {
 std::atomic<uint32_t> gBuffersMade{0}, gBuffersReused{0};
 std::atomic<uint64_t> gBytesMade{0};
 
-std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why) {
+std::shared_ptr<Buffer> newBuffer(Gpu& gpu, uint64_t length, std::string* why, bool zeroContents) {
+    gpuBoPoolWatchPressure();
+    const uint64_t req = length ? length : 1;
+    std::unique_ptr<Bo> bo;
+    const bool poolable = req <= GpuBoPoolState::kMaxEntry;
+    const uint64_t allocSize = poolable ? boSizeClass(req) : req;
+    if (poolable) {
+        bo = gpuBoPoolTake(&gpu, allocSize);
+        if (bo != nullptr) {
+            gBuffersReused++;
+            if (zeroContents && bo->cpu() != nullptr) {
+                std::memset(bo->cpu(), 0, size_t(req));
+            }
+            return addressed(&gpu, new Buffer(std::move(bo), length));
+        }
+    }
     gBuffersMade++;
-    gBytesMade += length;
+    gBytesMade += allocSize;
     int error = 0;
-    std::unique_ptr<Bo> bo = gpu.newBo(length, kBoWriteCombined, &error);
+    bo = gpu.newBo(allocSize, kBoWriteCombined, &error);
     if (bo == nullptr) {
         *why = "the driver gave no buffer of " + std::to_string(length) + " bytes: " + strerror(error);
         return nullptr;
     }
-    return addressed(new Buffer(std::move(bo), length));
+    return addressed(poolable ? &gpu : nullptr, new Buffer(std::move(bo), length));
 }
 
 namespace {
