@@ -2070,7 +2070,9 @@ extern "C" void hakios_metal_aux015_finish(hakios_metal_cb* cb,const void* pass)
 }
 extern "C" uint32_t hakios_metal_aux015_hits(hakios_metal_cb* cb){return !cb->deferrer?cb->aux015Hits:0;}
 void hakios_metal_cb_commit(hakios_metal_cb* cb, void (*callback)(hakios_metal_cb*, void*), void* context) {
-    if (deferring(cb)) return cb->deferrer->post(cb->pending, [cb, callback, context] { hakios_metal_cb_commit(cb, callback, context); });
+    // Drain deferred recording and submit synchronously so DPU/IOMobileFramebuffer
+    // always observes a real hardware fence immediately after -commit returns.
+    if (deferring(cb)) syncOne(cb);
     if (hackiosProfileEnabled()) {
         const uint64_t committed=hackiosNowNs();const auto choice=cb->ab006;const bool mixed=cb->ab006Mixed;
         cb->cb->addCompletedHandler([committed,choice,mixed,hits=(uint64_t(cb->aux015Reasons)<<32)|cb->aux015Hits](CommandBuffer& completed) { hackiosProfileCompleted(completed,committed,choice,mixed,hits); });
