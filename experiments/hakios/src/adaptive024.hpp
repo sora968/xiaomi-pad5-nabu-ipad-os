@@ -45,8 +45,8 @@ class Registry {
 public:
     static bool better(const Average& s,const Average& g) {
         // Compensate for added recording CPU and require at least 12.5% GPU savings (025 experiment).
-        // 250 us minimum savings covers multi-pass workloads (e.g. 4x 1.3ms -> 4x 0.8ms = 2ms/frame saved).
-        return s.n>=3&&g.n>=3&&s.us-g.us>=250.&&g.us<=s.us*.875;
+        // This is a conservative GPU selection rule, not a CPU timing estimate.
+        return s.n>=3&&g.n>=3&&s.us-g.us>=500.&&g.us<=s.us*.875;
     }
     Choice begin(uintptr_t queue,uintptr_t command,uint64_t key,uint64_t now) {
         expire(now);
@@ -59,7 +59,7 @@ public:
         }
         Entry& e=q.entries[key];if(!e.serial)e.serial=++serial_;e.used=now;++e.choices;
         bool gm=false;
-        if(e.cost[0].n>=3&&e.cost[0].us>=800.) {
+        if(e.cost[0].n>=3&&e.cost[0].us>=1500.) {
             if(e.cost[1].n<3)gm=!hasPendingProbe(queue,e.serial);
             else {
                 gm=better(e.cost[0],e.cost[1]);
@@ -68,7 +68,7 @@ public:
                 const double faster=std::min(e.cost[0].us,e.cost[1].us);
                 const double slower=std::max(e.cost[0].us,e.cost[1].us);
                 const double gap=slower-faster;
-                const uint64_t probeEvery=(gap>=300.)?1024u:256u;
+                const uint64_t probeEvery=(gap>=1500.)?1024u:(gap>=500.?512u:128u);
                 if(e.choices%probeEvery==0)gm=!gm;
                 if(gm&&!better(e.cost[0],e.cost[1])&&hasPendingProbe(queue,e.serial))gm=false;
             }
