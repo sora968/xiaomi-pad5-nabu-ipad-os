@@ -2,11 +2,12 @@ extern int h054privateReady(hakios_metal_texture*,hakios_metal_device*);
 extern int h053isCompressed(hakios_metal_texture*);
 /* Private single-sample color targets (linear and UBWC-compressed). Ownership and
  * all-use completion are checked before pooling. Reuse preserves fresh-zero backing
- * and CPU fencing. 32 slots / 128 MiB (max 32 MiB/target), 750 ms idle expiry,
+ * and CPU fencing. 32 slots / 128 MiB (max 32 MiB/target), 30 s idle expiry,
  * instant release on memory pressure. */
 #define HM053_SLOTS 32
 #define HM053_BUDGET (128ull<<20)
 #define HM053_MAX_ENTRY (32ull<<20)
+#define HM053_IDLE_US 30000000ull
 extern int h053privateReset(hakios_metal_texture*,hakios_metal_device*);
 __attribute__((visibility("default"))) int hackios053_private_pool_metrics(uint64_t*,unsigned,unsigned);
 struct hm053slot {hakios_metal_texture*t;id device;unsigned w,h,format;MTLTextureUsage usage;uint64_t owner,bytes,at;BOOL deferred,compressed;};
@@ -21,8 +22,8 @@ static BOOL hm053enabled(void){int override=__atomic_load_n(&hm053override,__ATO
 static void hm053dispose(struct hm053slot*s,unsigned n){for(unsigned i=0;i<n;i++){hakios_metal_texture_free(s[i].t);[s[i].device release];}}
 static void hm053detach(unsigned i,struct hm053slot*out,unsigned*n){out[(*n)++]=hm053slots[i];hm053bytes-=hm053slots[i].bytes;memset(&hm053slots[i],0,sizeof(hm053slots[i]));}
 static void hm053schedule(void);
-static void hm053timer(void*unused){(void)unused;@autoreleasepool{struct hm053slot gone[HM053_SLOTS];unsigned n=0;uint64_t now=l17us();pthread_mutex_lock(&hm053lock);hm053armed=NO;for(unsigned i=0;i<HM053_SLOTS;i++)if(hm053slots[i].t&&now-hm053slots[i].at>=750000)hm053detach(i,gone,&n);hm053schedule();pthread_mutex_unlock(&hm053lock);hm053dispose(gone,n);}}
-static void hm053schedule(void){if(hm053armed||!hm053bytes)return;uint64_t first=UINT64_MAX;for(unsigned i=0;i<HM053_SLOTS;i++)if(hm053slots[i].t&&hm053slots[i].at<first)first=hm053slots[i].at;uint64_t now=l17us(),at=first+750000;hm053armed=YES;dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((at>now?at-now:1)*1000)),dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),NULL,hm053timer);}
+static void hm053timer(void*unused){(void)unused;@autoreleasepool{struct hm053slot gone[HM053_SLOTS];unsigned n=0;uint64_t now=l17us();pthread_mutex_lock(&hm053lock);hm053armed=NO;for(unsigned i=0;i<HM053_SLOTS;i++)if(hm053slots[i].t&&now-hm053slots[i].at>=HM053_IDLE_US)hm053detach(i,gone,&n);hm053schedule();pthread_mutex_unlock(&hm053lock);hm053dispose(gone,n);}}
+static void hm053schedule(void){if(hm053armed||!hm053bytes)return;uint64_t first=UINT64_MAX;for(unsigned i=0;i<HM053_SLOTS;i++)if(hm053slots[i].t&&hm053slots[i].at<first)first=hm053slots[i].at;uint64_t now=l17us(),at=first+HM053_IDLE_US;hm053armed=YES;dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,(int64_t)((at>now?at-now:1)*1000)),dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0),NULL,hm053timer);}
 static void hm053watch(void){static dispatch_once_t once;dispatch_once(&once,^{hm053pressure=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,DISPATCH_MEMORYPRESSURE_NORMAL|DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0));if(hm053pressure){dispatch_source_set_event_handler(hm053pressure,^{@autoreleasepool{unsigned long flags=dispatch_source_get_data(hm053pressure);struct hm053slot gone[HM053_SLOTS];unsigned n=0;pthread_mutex_lock(&hm053lock);if(flags&(DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL)){hm053blocked=YES;for(unsigned i=0;i<HM053_SLOTS;i++)if(hm053slots[i].t)hm053detach(i,gone,&n);}else if(flags&DISPATCH_MEMORYPRESSURE_NORMAL)hm053blocked=NO;pthread_mutex_unlock(&hm053lock);hm053dispose(gone,n);}});dispatch_resume(hm053pressure);}});}
 static BOOL hm053formatOk(MTLPixelFormat f){return f==MTLPixelFormatBGRA8Unorm||f==MTLPixelFormatBGRA8Unorm_sRGB||f==MTLPixelFormatRGBA8Unorm||f==MTLPixelFormatRGBA8Unorm_sRGB||f==MTLPixelFormatRGBA16Float;}
 static BOOL hm053eligible(MTLTextureDescriptor*d,MTLTextureUsage usage){return hm053enabled()&&d.storageMode==MTLStorageModePrivate&&d.textureType==MTLTextureType2D&&hm053formatOk(d.pixelFormat)&&d.mipmapLevelCount==1&&d.sampleCount==1&&d.arrayLength==1&&d.depth==1&&usage==(MTLTextureUsageShaderRead|MTLTextureUsageRenderTarget);}

@@ -135,7 +135,8 @@ bool CommandBuffer::groupPiece(uint64_t bytes, Piece* out, std::string* why) {
     bytes = (std::max<uint64_t>(bytes, 1) + kPieceAlign - 1) & ~(kPieceAlign - 1);
     if (bytes > kSlabBytes / 4) return piece(bytes, out, why);
     if (groupSlab_ == nullptr || kSlabBytes - groupSlabUsed_ < bytes) {
-        groupSlab_ = queue_.takeSlab(kSlabBytes, why);
+        // groupPiece only receives exact-length memcpy of PM4 draw-state groups; skip 256 KB WC memset.
+        groupSlab_ = queue_.takeRawTableSlab053(kSlabBytes, why);
         groupSlabUsed_ = 0;
         if (groupSlab_ == nullptr) return false;
         slabs_.push_back(groupSlab_);

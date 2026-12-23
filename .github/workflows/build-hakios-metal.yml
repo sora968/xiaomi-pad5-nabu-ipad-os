@@ -541,6 +541,23 @@ jobs:
           run_checked([
               str(ldid_bin), "-Iorg.nabu.classicfix", "-Hsha256", "-Cadhoc", "-S", str(cf_dylib),
           ], "ldid codesign libnabu.classicfix.dylib")
+
+          # Also build & sign backboardd wake-brightness guard (keeps Auto-Brightness ON without lock/wake reset)
+          wb_src = hak / "tools/nabu_wakebright.m"
+          wb_dylib = out / "libnabu.wakebright.dylib"
+          print(f"Building {wb_dylib}...", flush=True)
+          run_checked([
+              str(ios_bin / "ios-clang"),
+              "-x", "objective-c", "-fobjc-runtime=ios-16.5.0", "-fno-objc-arc",
+              "-O2", "-dynamiclib", "-Wall", "-Wextra", "-Wno-unused-parameter",
+              "-Wl,-no_adhoc_codesign", "-Wl,-install_name,/var/jb/usr/lib/libnabu.wakebright.dylib",
+              str(wb_src),
+              "-lobjc", "-framework", "Foundation",
+              "-o", str(wb_dylib),
+          ], "build libnabu.wakebright.dylib")
+          run_checked([
+              str(ldid_bin), "-Iorg.nabu.wakebright", "-Hsha256", "-Cadhoc", "-S", str(wb_dylib),
+          ], "ldid codesign libnabu.wakebright.dylib")
           PY
 
       - name: Upload built driver artifact
@@ -551,6 +568,7 @@ jobs:
             out/hakios-metal-ios/libhackios001-metal.dylib
             out/hakios-metal-ios/nabu-metal-bench
             out/hakios-metal-ios/libnabu.classicfix.dylib
+            out/hakios-metal-ios/libnabu.wakebright.dylib
             out/hakios-metal-ios/SHA256SUMS.txt
             out/hakios-metal-ios/build-manifest.json
           retention-days: 30
@@ -570,5 +588,6 @@ jobs:
             out/hakios-metal-ios/libhackios001-metal.dylib \
             out/hakios-metal-ios/nabu-metal-bench \
             out/hakios-metal-ios/libnabu.classicfix.dylib \
+            out/hakios-metal-ios/libnabu.wakebright.dylib \
             out/hakios-metal-ios/SHA256SUMS.txt \
             out/hakios-metal-ios/build-manifest.json

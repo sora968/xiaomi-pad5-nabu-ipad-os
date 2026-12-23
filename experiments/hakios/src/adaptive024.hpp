@@ -7,7 +7,9 @@
 #include <limits>
 namespace adaptive024 {
 constexpr uint64_t kTokenBit=1ull<<63;
-constexpr uint64_t kIdleNs=5000000000ull,kPendingNs=10000000000ull;
+// Keep learned GMEM vs sysmem verdicts warm for 10 min (bounded by kEntries=64, ~4 KB) so
+// returning to App Library / Widgets never triggers a 3-frame sysmem cold hitch.
+constexpr uint64_t kIdleNs=600000000000ull,kPendingNs=10000000000ull;
 constexpr size_t kQueues=16,kEntries=64,kPending=256;
 struct Average {
     unsigned n=0;double us=0;

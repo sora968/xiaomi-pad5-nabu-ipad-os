@@ -865,7 +865,20 @@ extern "C" __attribute__((visibility("hidden"))) int h053privateReset(hakios_met
  if(!h054privateReady(t,d))return EBUSY;
  auto&bo=t->texture->buffer()->bo();int rc=d->gpu->cpuPrep(bo,2,0); // MSM_PREP_WRITE; native052 waits all BO users.
  if(rc)return rc;
- std::memset(bo.cpu(),0,bo.size());d->gpu->cpuFini(bo);return 0;
+ // For UBWC compressed render targets, zero only the flag buffer prefix (~64 KB vs 16+ MB),
+ // matching Texture::make / Freedreno fd6_clear_ubwc: flag 0x00 marks fast-cleared zero tiles
+ // and avoids multi-millisecond Write-Combined memset stalls on CoreAnimation pool reuse.
+ uint64_t zeroBytes = bo.size();
+ if (t->texture->compressed()) {
+     const uint64_t base = t->texture->buffer()->gpuAddress();
+     const uint64_t data = t->texture->gpuAddress();
+     if (data > base && (data - base) <= bo.size()) {
+         zeroBytes = data - base;
+     }
+ }
+ std::memset(bo.cpu(),0,zeroBytes);
+ t->texture->buffer()->setDiscarded(false);
+ d->gpu->cpuFini(bo);return 0;
 }
 extern "C" unsigned h053trackerReason(const void*,uint32_t,uint64_t);
 extern "C" __attribute__((visibility("hidden"))) unsigned h053privateReason(hakios_metal_texture*t,hakios_metal_device*d){
