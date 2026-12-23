@@ -449,8 +449,9 @@ private:
         uint8_t* contents() const { return static_cast<uint8_t*>(buffer->contents()) + offset; }
     };
     bool piece(uint64_t bytes, Piece* out, std::string* why);
-    bool allocatePiece053(uint64_t bytes, Piece* out, std::string* why, bool renderTable);
-    bool tablePiece053(Piece* out, std::string* why) { return allocatePiece053(render::kTableBytes,out,why,true); }
+    bool allocatePiece053(uint64_t bytes, Piece* out, std::string* why, bool renderTable, bool skipZero = false);
+    bool tablePiece053(Piece* out, std::string* why) { return allocatePiece053(render::kTableBytes, out, why, true, false); }
+    bool drawTablePiece053(Piece* out, std::string* why) { return allocatePiece053(render::kTableBytes, out, why, true, true); }
     std::shared_ptr<Buffer> slab_;
     // ...and the draw-state groups' own (appendGrouped): small and many, kept apart from the tables and uploads so that
     // where those lie does not depend on whether a pass's state went into groups
@@ -473,6 +474,13 @@ private:
     // the GPU address of K's words in this buffer, uploading them when they are not there; 0 with *WHY when out of memory
     uint64_t programAddress(const Kernel& k, std::string* why);
     std::unordered_multimap<const uint32_t*, Uploaded> uploaded_;
+    struct ProgMru {
+        const uint32_t* ptr = nullptr;
+        uint32_t numWords = 0, first = 0, last = 0;
+        uint64_t gpuAddress = 0;
+    };
+    ProgMru progMru_[2];
+    uint32_t progMruNext_ = 0;
 
     // The queue, kept alive by every command buffer of it: the last reference to a queue may go inside a completed
     // handler (the plug-in's command buffer releasing its queue there), and the buffer still gives its memory back to

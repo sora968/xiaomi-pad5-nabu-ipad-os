@@ -611,8 +611,8 @@ bool placeCopies(std::vector<PushedRange>* ranges, uint32_t* at, const Stage& st
 
 struct StageTextures {
     uint32_t numTex = 0, numSamp = 0;
-    uint32_t texWords[kMaxDrawTextureSlots][16] = {};
-    uint32_t sampWords[kMaxDrawTextureSlots][4] = {};
+    uint32_t texWords[kMaxDrawTextureSlots][16];
+    uint32_t sampWords[kMaxDrawTextureSlots][4];
 };
 
 const char* elementOf(uint8_t e) { return e == kElemFloat ? "float" : e == kElemUint ? "uint" : e == kElemInt ? "int" : "?"; }
@@ -676,7 +676,10 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
     }
     for (uint32_t t = 0; t < out->numTex; t++) {
         const KernelTexture& kt = k.textures[t];
-        if (kt.kind != kTexSampled) continue;
+        if (kt.kind != kTexSampled) {
+            memset(out->texWords[t], 0, sizeof out->texWords[t]);
+            continue;
+        }
         if (kt.fbTarget != 0) {
             // a framebuffer fetch's slot (compiler.cpp: lowerFbRead): the attachment it reads, at the level the pass draws
             const Attachment a = attachmentOf(pass, kt.fbTarget - 1u);
@@ -751,7 +754,10 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
         if ((k.samplerMask >> m) & 1) out->numSamp = m + 1;
     }
     for (uint32_t m = 0; m < out->numSamp; m++) {
-        if (((k.samplerMask >> m) & 1) == 0) continue;
+        if (((k.samplerMask >> m) & 1) == 0) {
+            memset(out->sampWords[m], 0, 16);
+            continue;
+        }
         if (m >= b.samplers.size() || b.samplers[m] == nullptr) {
             // nothing bound: Metal leaves a sample through it undefined, and an uber shader declares samplers a draw does
             // not reach. All-zero words are a valid sampler (nearest, repeat), so what such a slot reads is defined here.
@@ -831,10 +837,12 @@ static_assert(kMaxGfxIbos >= kMaxVertexBuffers, "the table holds an IBO per Meta
 
 struct GfxIbos {
     uint32_t count = 0;
-    uint32_t words[kMaxVertexBuffers][16] = {};
+    uint32_t words[kMaxVertexBuffers][16];
 };
 
 bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindings& fsb, uint32_t fsBase, GfxIbos* out, std::string* why) {
+    out->count = 0;
+    if (vs.k.numSsbos == 0 && fs.k.numSsbos == 0) return true;
     const Binding* chosen[kMaxVertexBuffers] = {};
     for (const auto& [s, b] : {std::pair<const Stage*, const Bindings*>{&vs, &vsb}, {&fs, &fsb}}) {
         // the FS was compiled with its [[buffer(n)]] at slot FS_BASE + n (Program::fsIboBase): the slots under it are
@@ -843,14 +851,7 @@ bool gfxIbos(const Stage& vs, const Bindings& vsb, const Stage& fs, const Bindin
         for (uint32_t tableSlot = base; tableSlot < s->k.numSsbos; tableSlot++) {
             const uint32_t slot = tableSlot - base;
             if (slot >= b->buffers.size() || b->buffers[slot].buffer == nullptr) {
-                // ir3 counts SSBOs by the highest one the function declares, not by the ones it reaches
-                // (shader_info.num_ssbos), so an unbound slot may be one no instruction reads, as mask_color_fragment's
-                // 1 is. Every unbound slot, the highest too, gets turnip's null descriptor (all zeros,
-                // tu_descriptor_set.cc's nullDescriptor), which a load reads as 0 and a store leaves alone, never another
-                // binding's memory. The highest was refused once, for being the one a read cannot be told from; but a
-                // read the draw never makes is what an Apple GPU leaves unbound as well: VFX's particle_quad_vert
-                // addresses prev_next [[buffer(13)]] only for ribbons, and binds it only for them -- refused, every
-                // particle draw of WeatherUI's skies (clouds, stars, rain) was dropped.
+                if (chosen[tableSlot] == nullptr) memset(out->words[tableSlot], 0, sizeof out->words[tableSlot]);
                 out->count = std::max(out->count, tableSlot + 1);
                 continue;
             }
@@ -1339,15 +1340,25 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     pm4::Stream& sFsOutputs = (ex & kStaticsFsOutputs) ? stream : stat;
     const Stage& vs = program.vs;
     // A [[color(n)]] the pass has no attachment n for is written nowhere: Metal leaves that pipeline slot's format Invalid
-    // and discards the output (CoreAnimation's fixed_frag_lph_cpf writes three into passes of one). The stage is drawn
-    // as if it did not write it -- no register for the slot, RB_MRT_CONTROL 0 -- which is the slot nothing writes.
-    Stage fsDrawn = program.fs;
-    // (a dual-source stage's second colour is the blend's second source, not attachment 1's: it is kept)
+    // and discards the output (CoreAnimation's fixed_frag_lph_cpf writes three into passes of one). Only copy Stage when
+    // at least one output slot actually needs masking.
+    bool needsFsMask = false;
     for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
         if (i == 1 && program.fs.dualSrcBlend) continue;
-        if (fsDrawn.colorRegid[i] != kRegidNone && attachmentOf(pass, i).texture == nullptr) fsDrawn.colorRegid[i] = kRegidNone;
+        if (program.fs.colorRegid[i] != kRegidNone && attachmentOf(pass, i).texture == nullptr) {
+            needsFsMask = true;
+            break;
+        }
     }
-    const Stage& fs = fsDrawn;
+    Stage fsDrawn;
+    if (needsFsMask) {
+        fsDrawn = program.fs;
+        for (uint32_t i = 0; i < kMaxColorOutputs; i++) {
+            if (i == 1 && program.fs.dualSrcBlend) continue;
+            if (fsDrawn.colorRegid[i] != kRegidNone && attachmentOf(pass, i).texture == nullptr) fsDrawn.colorRegid[i] = kRegidNone;
+        }
+    }
+    const Stage& fs = needsFsMask ? fsDrawn : program.fs;
     // --- the two stages ---
     if (vs.kind != kStageVertex) {
         return refuse(why, std::string(stageName(vs)) + " is not a vertex stage");
@@ -1361,7 +1372,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         return false;
     }
     // each stage's pushed constant ranges out of its own [[buffer(n)]] table (Metal's setVertexBuffer / setFragmentBuffer)
-    std::vector<PushedRange> vsRanges, fsRanges;
+    static thread_local std::vector<PushedRange> vsRanges, fsRanges;
+    vsRanges.clear();
+    fsRanges.clear();
     if (!pushedRanges(vs, vsBindings, &vsRanges, why) || !pushedRanges(fs, fsBindings, &fsRanges, why)) {
         return false;
     }
@@ -1496,7 +1509,9 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (!stageTextures(vs, vsBindings, pass, &vsTex, why, gmem) || !stageTextures(fs, fsBindings, pass, &fsTex, why, gmem)) {
         return false;
     }
-    std::vector<uint32_t> vsUbos, fsUbos;
+    static thread_local std::vector<uint32_t> vsUbos, fsUbos;
+    vsUbos.clear();
+    fsUbos.clear();
     if (!uboDescriptors(vs, vsBindings, vsProgram, &vsUbos, why) || !uboDescriptors(fs, fsBindings, fsProgram, &fsUbos, why)) {
         return false;
     }
@@ -1636,8 +1651,12 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     if (whole) {
         tableStart(tableCpu);
     }
-    memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before the flush below writes it)
-    memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
+    if (fs.fbRead != 0) {
+        memset(tableCpu + kTableFbReadFlushAt, 0, 4);   // (the draw's own table: zero before the flush below writes it)
+    }
+    if (ibos.count != 0) {
+        memcpy(tableCpu + kGfxIboAt, ibos.words, size_t(ibos.count) * 64);
+    }
     /*
      * The slots the stages use, and no more: every loaded descriptor is copied in full from the zero-initialized
      * StageTextures/GfxIbos arrays, and a stage reads only as many descriptors as its
@@ -1656,28 +1675,26 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     MrtWords mrts[kMaxColorOutputs] = {};
     uint32_t srgbMask = 0;
-    for (uint32_t i = 0; i < numRt; i++) {
-        // (an unwritten slot with no attachment of its own names another attachment's memory: valid, and never written.
-        // In a pass of depth alone it names the depth texture's, as RGBA8 -- 4 bytes a pixel as Depth32Float's plane is,
-        // so its rows are the depth's rows -- which RB_MRT_CONTROL 0 never lets it write; memory the pass owns rather
-        // than address 0, which nothing maps)
-        const Attachment a = attachmentOf(pass, i);
-        const Texture* named = a.texture != nullptr ? a.texture : firstAttachment(pass) != pass.depth ? firstAttachment(pass) : nullptr;
-        if (named == nullptr) {
-            const FormatInfo& rgba = *formatInfo(PixelFormat::kRGBA8Unorm);
-            const Texture& d = *pass.depth;
-            mrts[i] = MrtWords{rbMrtBufInfo(rgba.fmt6, TILE6_LINEAR, rgba.swap), rbMrtPitch(uint32_t(d.bytesPerRow())), rbMrtArrayPitch(uint32_t(d.buffer()->length())),
-                               uint32_t(d.gpuAddress()), uint32_t(d.gpuAddress() >> 32), 0, spFsMrtReg(rgba.fmt6, false, false), false};
-            continue;
+    if (o.mrt || o.renderCntl) {
+        for (uint32_t i = 0; i < numRt; i++) {
+            const Attachment a = attachmentOf(pass, i);
+            const Texture* named = a.texture != nullptr ? a.texture : firstAttachment(pass) != pass.depth ? firstAttachment(pass) : nullptr;
+            if (named == nullptr) {
+                const FormatInfo& rgba = *formatInfo(PixelFormat::kRGBA8Unorm);
+                const Texture& d = *pass.depth;
+                mrts[i] = MrtWords{rbMrtBufInfo(rgba.fmt6, TILE6_LINEAR, rgba.swap), rbMrtPitch(uint32_t(d.bytesPerRow())), rbMrtArrayPitch(uint32_t(d.buffer()->length())),
+                                   uint32_t(d.gpuAddress()), uint32_t(d.gpuAddress() >> 32), 0, spFsMrtReg(rgba.fmt6, false, false), false};
+                continue;
+            }
+            mrts[i] = a.texture != nullptr ? mrtWords(*named, a.level, a.slice)
+                                           : mrtWords(*named, named == attachmentOf(pass, 0).texture ? attachmentOf(pass, 0).level : 0,
+                                                      named == attachmentOf(pass, 0).texture ? attachmentOf(pass, 0).slice : 0);
+            if (mrts[i].srgb && fs.colorRegid[i] != kRegidNone) srgbMask |= 1u << i;
         }
-        mrts[i] = a.texture != nullptr ? mrtWords(*named, a.level, a.slice)
-                                       : mrtWords(*named, named == attachmentOf(pass, 0).texture ? attachmentOf(pass, 0).level : 0,
-                                                  named == attachmentOf(pass, 0).texture ? attachmentOf(pass, 0).slice : 0);
-        if (mrts[i].srgb && fs.colorRegid[i] != kRegidNone) srgbMask |= 1u << i;
-    }
-    // each attachment's bin in a pass drawn in tiles
-    for (uint32_t i = 0; gmem != nullptr && i < numRt; i++) {
-        if (attachmentOf(pass, i).texture != nullptr) mrts[i].baseGmem = gmem->base[i];
+        // each attachment's bin in a pass drawn in tiles
+        for (uint32_t i = 0; gmem != nullptr && i < numRt; i++) {
+            if (attachmentOf(pass, i).texture != nullptr) mrts[i].baseGmem = gmem->base[i];
+        }
     }
     const a6xx_threadsize fsThreads = fs.k.doubleThreadsize ? THREAD128 : THREAD64;
     const uint32_t* ij = fs.ijRegid;
@@ -3179,17 +3196,8 @@ void programPart(const std::vector<uint32_t>& w, std::vector<uint32_t>* out) {
 // a pass's words onto the command buffer's stream, packet by packet, behind a NOP that marks where an encoder began
 // (for whoever reads the stream back)
 void appendStream(pm4::Stream& to, const pm4::Stream& from) {
-    const std::vector<uint32_t>& w = from.words();
     to.packet(pm4::kNop, nullptr, 0);
-    for (size_t i = 0; i < w.size();) {
-        pm4::Header h = render::ownHeader(w[i]);
-        if (h.kind == pm4::Header::kRegisters) {
-            to.registers(h.reg, &w[i + 1], h.count);
-        } else {
-            to.packet(h.opcode, h.count ? &w[i + 1] : nullptr, h.count);
-        }
-        i += 1 + h.count;
-    }
+    to.appendRaw(from.words());
 }
 
 // appendStream for the draws of one pass, leaving out every register write that puts the value the register already
@@ -3198,14 +3206,17 @@ void appendStream(pm4::Stream& to, const pm4::Stream& from) {
 // time for a draw (12.4 us measured, probe "pass cost") goes on reading them. Written whatever it holds: a register
 // that is a command (HLSQ_INVALIDATE_CMD). Forgotten: everything, at a packet that may change registers behind the
 // stream's back -- anything but the waits, loads, draws, events and markers a draw is made of.
-bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegShadow& regs) {
+bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegShadow& regs, bool knownSameProgram = false) {
     bool forgot = false;
     using namespace a6xx;
     const std::vector<uint32_t>& w = from.words();
     // (the program the draw before had, in this stream: its invalidate and preloads left out -- programPart)
     static thread_local std::vector<uint32_t> program;
-    programPart(w, &program);
-    const bool sameProgram = !program.empty() && program == regs.program;
+    bool sameProgram = knownSameProgram;
+    if (!knownSameProgram) {
+        programPart(w, &program);
+        sameProgram = !program.empty() && program == regs.program;
+    }
     to.packet(pm4::kNop, nullptr, 0);
     for (size_t i = 0; i < w.size();) {
         pm4::Header h = render::ownHeader(w[i]);
@@ -3239,7 +3250,7 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
         }
         i += 1 + h.count;
     }
-    if (!forgot) regs.program = program;
+    if (!forgot && !knownSameProgram) regs.program = program;
     return forgot;
 }
 
@@ -3696,7 +3707,11 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
         return fail(std::string("no memory for the fragment program: ") + why);
     }
     Piece table;
-    if (!tablePiece053(&table, &why)) {
+    const bool needOwnTable =
+        !(open_ != nullptr && !program.fs.fbRead && program.vs.k.numTextureSlots == 0 && program.fs.k.numTextureSlots == 0 &&
+          program.vs.k.numSsbos == 0 && program.fs.k.numSsbos == 0 && program.vs.k.numIbos == 0 && program.fs.k.numIbos == 0 &&
+          program.vs.k.numUboRanges == 0 && program.fs.k.numUboRanges == 0 && d.visibilityMode == 0);
+    if (needOwnTable && !drawTablePiece053(&table, &why)) {
         return fail(std::string("no memory for the draw's table: ") + why);
     }
     // Only promote options.gmem under adaptive024 for eligible passes, depth/LRZ passes, or MSAA passes.
@@ -3984,6 +3999,7 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
     }
     int staticFound = -1;
     uint64_t staticHash = 0;
+    bool sysmemStaticsCached = false;
     static thread_local pm4::Stream staticWords;
     staticWords.clear();
     if (staticsOk) {
@@ -4003,6 +4019,11 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
         drawstats::joined.fetch_add(1, std::memory_order_relaxed);
         encodeOptions.zsNone = encodeOptions.mrt = encodeOptions.msaaOff = encodeOptions.renderCntl = encodeOptions.lrzOff = false;
         encodeOptions.vpc = encodeOptions.fsInputs = encodeOptions.fsOutputs = false;
+        if (!dual && program.vs.k.pvtmemSize == 0 && program.fs.k.pvtmemSize == 0 &&
+            program.vs.k.numSsbos == 0 && program.fs.k.numSsbos == 0 &&
+            program.vs.k.numIbos == 0 && program.fs.k.numIbos == 0) {
+            sysmemStaticsCached = true;
+        }
     }
     if (gmemOff_ & kGmemFetchBarrier) encodeOptions.fbReadOrdered = false;
     if (gmemOff_ & kGmemSysmemUnordered) encodeOptions.fbReadOrderedSysmem = false;
@@ -4056,8 +4077,11 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
             }
         }
     }
-    if (!render::encodeInPass(body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, table.gpuAddress(), table.contents(), &why, encodeOptions,
-                              gmem ? &plan : nullptr, afterFetch, staticsOk && staticFound < 0 ? &staticWords : nullptr, staticFound >= 0,
+    const uint64_t drawTableGpu = needOwnTable ? table.gpuAddress() : (joins ? open_->table : passTable.gpuAddress());
+    uint8_t* const drawTableCpu = needOwnTable ? table.contents() : nullptr;
+    if (!render::encodeInPass(body, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, drawTableGpu, drawTableCpu, &why, encodeOptions,
+                              gmem ? &plan : nullptr, afterFetch, staticsOk && staticFound < 0 ? &staticWords : nullptr,
+                              staticFound >= 0 || sysmemStaticsCached,
                               lrzActive ? &lrzNext : nullptr, lrzActive ? &lrzRes : nullptr)) {
         gmemClears_ = 0;
         return refuseWork(why);
@@ -4065,16 +4089,22 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
     if (dual) {
         // the same draw for sysmem: its table the same words but for a fetch's descriptor, which reads memory there
         Piece sysTable = table;
-        if (program.fs.fbRead && !tablePiece053(&sysTable, &why)) {
-            gmemClears_ = 0;
-            return fail(std::string("no memory for the draw's table: ") + why);
+        uint64_t sysTableGpu = drawTableGpu;
+        uint8_t* sysTableCpu = drawTableCpu;
+        if (program.fs.fbRead) {
+            if (!drawTablePiece053(&sysTable, &why)) {
+                gmemClears_ = 0;
+                return fail(std::string("no memory for the draw's table: ") + why);
+            }
+            sysTableGpu = sysTable.gpuAddress();
+            sysTableCpu = sysTable.contents();
         }
         render::Options sysOptions = encodeOptions;
         sysOptions.visCullUse = options.visCullUse;
         sysOptions.fbReadBarrier = options.fbReadBarrier;
         sysOptions.fbReadOrderAll = false;
         sysOptions.fbReadBarrierLight = options.fbReadBarrierLight;
-        if (!render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTable.gpuAddress(), sysTable.contents(), &why,
+        if (!render::encodeInPass(bodySys, program, pass, d, *vsb, *fsb, vsProgram, fsProgram, sysTableGpu, sysTableCpu, &why,
                                   sysOptions, nullptr, joins && open_->lastFetched, nullptr, false,
                                   lrzActive ? &lrzNext : nullptr, lrzActive ? &lrzRes : nullptr)) {
             gmemClears_ = 0;
@@ -4197,7 +4227,7 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
         std::swap(open_->staticKey, staticKey);
         keySpare = std::move(staticKey);
     } else if (options.dedupRegs && open_->options.dedupRegs) {
-        bool forgot = appendDeduped(into, body, open_->gmem ? open_->bodyRegs : open_->regs);
+        bool forgot = appendDeduped(into, body, open_->gmem ? open_->bodyRegs : open_->regs, sysmemStaticsCached);
         if (open_->dual) forgot = appendDeduped(open_->sysStream, bodySys, open_->regs) || forgot;
         if (forgot) staticKey.clear();
         std::swap(open_->staticKey, staticKey);

@@ -92,6 +92,9 @@ public:
     }
     void clear() { words_.clear(); }   // (the memory stays: a stream used again grows no more)
     void reserve(size_t words) { words_.reserve(words); }
+    void appendRaw(const std::vector<uint32_t>& w) {
+        if (!w.empty()) words_.insert(words_.end(), w.begin(), w.end());
+    }
     // the words' memory handed on, the stream left empty; and memory taken over, emptied: a command buffer's stream goes
     // back to its queue once its words are in the GPU's buffer, so that the next command buffer does not grow its own
     // from 512 words again, every doubling a copy and every large free a madvise (CommandQueue::submit)

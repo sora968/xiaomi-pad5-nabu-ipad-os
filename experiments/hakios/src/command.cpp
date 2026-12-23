@@ -84,9 +84,9 @@ constexpr uint64_t kPageAlign = 4096;
 }  // namespace
 
 bool CommandBuffer::piece(uint64_t bytes, Piece* out, std::string* why) {
-    return allocatePiece053(bytes,out,why,false);
+    return allocatePiece053(bytes, out, why, false, false);
 }
-bool CommandBuffer::allocatePiece053(uint64_t bytes, Piece* out, std::string* why,bool renderTable) {
+bool CommandBuffer::allocatePiece053(uint64_t bytes, Piece* out, std::string* why, bool renderTable, bool skipZero) {
     bytes = (std::max<uint64_t>(bytes, 1) + kPieceAlign - 1) & ~(kPieceAlign - 1);
     tableCount053(1,1);tableCount053(2,bytes);if(renderTable)tableCount053(8,1);
     const uint64_t align = bytes >= kPageAlign ? kPageAlign : kPieceAlign;
@@ -115,14 +115,14 @@ bool CommandBuffer::allocatePiece053(uint64_t bytes, Piece* out, std::string* wh
     if (out->buffer == nullptr) {
         return false;
     }
-    if(bytes<=kSlabBytes/4&&tableRaw053_) {
-        // Compute, uploaded words and all non-render pieces retain full zero initialization.
-        const uint64_t initialized=renderTable?uint64_t(render::kTableVsAt):bytes;
+    if (bytes <= kSlabBytes / 4 && tableRaw053_ && !skipZero) {
+        // Compute, uploaded words and pass tables retain zero initialization; per-draw tables write every used field explicitly.
+        const uint64_t initialized = renderTable ? uint64_t(render::kTableVsAt) : bytes;
 #if defined(TABLE053_POISON)
-        memset(out->contents(),0xa5,bytes);
+        memset(out->contents(), 0xa5, bytes);
 #endif
-        memset(out->contents(),0,initialized);
-        tableCount053(6,initialized);
+        memset(out->contents(), 0, initialized);
+        tableCount053(6, initialized);
     }
     if (out->offset == 0) {
         use(*out->buffer, true);
@@ -150,6 +150,15 @@ bool CommandBuffer::groupPiece(uint64_t bytes, Piece* out, std::string* why) {
 }
 
 uint64_t CommandBuffer::programAddress(const Kernel& k, std::string* why) {
+    if (k.numWords != 0 && k.words != nullptr) {
+        const uint32_t w0 = k.words[0], wLast = k.words[k.numWords - 1];
+        for (int s = 0; s < 2; s++) {
+            const ProgMru& m = progMru_[s];
+            if (m.ptr == k.words && m.numWords == k.numWords && m.first == w0 && m.last == wLast) {
+                return m.gpuAddress;
+            }
+        }
+    }
     const uint32_t n = std::max<uint32_t>(k.numWords, 1);
     auto same = [&](const Uploaded& u) {
         if (u.words.size() != k.numWords) return false;
@@ -158,9 +167,23 @@ uint64_t CommandBuffer::programAddress(const Kernel& k, std::string* why) {
         }
         return k.numWords == 0 || u.words.back() == k.words[k.numWords - 1];
     };
+    auto rememberMru = [&](uint64_t gpuAddr) {
+        if (k.numWords != 0 && k.words != nullptr) {
+            ProgMru& m = progMru_[progMruNext_ & 1u];
+            m.ptr = k.words;
+            m.numWords = k.numWords;
+            m.first = k.words[0];
+            m.last = k.words[k.numWords - 1];
+            m.gpuAddress = gpuAddr;
+            progMruNext_++;
+        }
+    };
     const auto [first, last] = uploaded_.equal_range(k.words);
     for (auto it = first; it != last; ++it) {
-        if (same(it->second)) return it->second.gpuAddress;
+        if (same(it->second)) {
+            rememberMru(it->second.gpuAddress);
+            return it->second.gpuAddress;
+        }
     }
     (void)n;
     std::shared_ptr<Buffer> b = queue_.programBuffer(k, why);
@@ -168,6 +191,7 @@ uint64_t CommandBuffer::programAddress(const Kernel& k, std::string* why) {
     use(*b, false);
     keep(b);
     uploaded_.emplace(k.words, Uploaded{std::vector<uint32_t>(k.words, k.words + k.numWords), b->gpuAddress()});
+    rememberMru(b->gpuAddress());
     return b->gpuAddress();
 }
 
