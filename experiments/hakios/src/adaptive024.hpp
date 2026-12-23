@@ -67,7 +67,8 @@ public:
                 // cause visible 1% low-frame spikes (120 Hz frame budget).
                 const double faster=std::min(e.cost[0].us,e.cost[1].us);
                 const double slower=std::max(e.cost[0].us,e.cost[1].us);
-                const uint64_t probeEvery=(slower-faster>=1500.&&slower>=faster*2.0)?512u:128u;
+                const double gap=slower-faster;
+                const uint64_t probeEvery=(gap>=1500.)?1024u:(gap>=500.?512u:128u);
                 if(e.choices%probeEvery==0)gm=!gm;
                 if(gm&&!better(e.cost[0],e.cost[1])&&hasPendingProbe(queue,e.serial))gm=false;
             }

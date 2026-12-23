@@ -309,7 +309,7 @@ static int run_bench(const char *dylib_path, int frames) {
         api.draw_stats(ds); // reset
         double cpu_sum = 0.0;
         unsigned gmem_passes = 0, gmem_tiles = 0;
-        for (int f = -3; f < frames; f++) {
+        for (int f = -8; f < frames; f++) {
             double f0 = now_ms();
             hakios_metal_cb *cb = api.cb_new(q);
             api.cb_set_profile(cb, 1);
@@ -372,7 +372,7 @@ static int run_bench(const char *dylib_path, int frames) {
     if (progSrgb && texSrgb && texSrgbRead) {
         api.draw_stats(ds);
         double cpu_sum = 0.0;
-        for (int f = -3; f < frames; f++) {
+        for (int f = -8; f < frames; f++) {
             double f0 = now_ms();
             hakios_metal_cb *cb = api.cb_new(q);
             api.cb_set_profile(cb, 1);
@@ -420,7 +420,7 @@ static int run_bench(const char *dylib_path, int frames) {
     if (texColor && texColor2 && texDepth) {
         api.draw_stats(ds);
         double cpu_sum = 0.0;
-        for (int f = -3; f < frames; f++) {
+        for (int f = -8; f < frames; f++) {
             double f0 = now_ms();
             hakios_metal_cb *cb = api.cb_new(q);
             api.cb_set_profile(cb, 1);
@@ -457,9 +457,8 @@ static int run_bench(const char *dylib_path, int frames) {
             }
         }
         api.draw_stats(ds);
-        printf("DRAW_STATS multipass_4x16 draws=%llu words=%llu words_per_draw=%.1f reg_pkts=%llu kept=%llu static_joined=%llu\n",
-               (unsigned long long)ds[0], (unsigned long long)ds[1],
-               ds[0] ? (double)ds[1] / (double)ds[0] : 0.0,
+        printf("DRAW_STATS multipass_4x16 draws=%llu words_in=%llu words_gpu=%llu reg_pkts=%llu kept=%llu static_joined=%llu\n",
+               (unsigned long long)ds[0], (unsigned long long)ds[1], (unsigned long long)ds[10],
                (unsigned long long)ds[2], (unsigned long long)ds[3], (unsigned long long)ds[11]);
         print_stats("multipass_4x16_draws", wall, gpu, frames, cpu_sum / frames);
     }
