@@ -177,12 +177,46 @@ thread_local bool Deferrer::worker_ = false;
 }  // namespace
 
 static std::atomic<uint64_t> coreDeviceIds018{0};
+struct UserBoPool {
+    static constexpr uint64_t kMaxEntry = 1ull << 20;   // 1 MiB max pooled MTLBuffer
+    static constexpr uint64_t kMaxBytes = 24ull << 20;  // 24 MiB conservative per-device cap
+    std::mutex lock;
+    std::unordered_map<uint64_t, std::vector<std::shared_ptr<Buffer>>> buckets;
+    uint64_t bytes = 0;
+
+    static uint64_t sizeClass(uint64_t req) {
+        uint64_t c = 4096;
+        while (c < req) c <<= 1;
+        return c;
+    }
+    std::shared_ptr<Buffer> take(uint64_t cap) {
+        std::lock_guard<std::mutex> g(lock);
+        auto it = buckets.find(cap);
+        if (it == buckets.end() || it->second.empty()) return nullptr;
+        auto b = std::move(it->second.back());
+        it->second.pop_back();
+        bytes -= cap;
+        return b;
+    }
+    void give(std::shared_ptr<Buffer> b) {
+        if (!b || b.use_count() != 1 || b->contents() == nullptr) return;
+        const uint64_t cap = b->capacity();
+        if (cap < 4096 || cap > kMaxEntry || (cap & (cap - 1)) != 0) return;
+        std::lock_guard<std::mutex> g(lock);
+        if (bytes + cap > kMaxBytes) return;
+        bytes += cap;
+        buckets[cap].push_back(std::move(b));
+    }
+};
 struct hakios_metal_device {
     const uint64_t coreOwner018=++coreDeviceIds018;
     std::unique_ptr<Gpu> gpu;
+    // Declared after gpu so all pooled BOs are destroyed before Gpu tears down.
+    std::shared_ptr<UserBoPool> boPool = std::make_shared<UserBoPool>();
 };
 struct hakios_metal_buffer {
     std::shared_ptr<Buffer> buffer;
+    std::weak_ptr<UserBoPool> boPool;
 };
 struct hakios_metal_library {
     std::vector<uint8_t> bytes;   // the library's own copy: MetalLibrary points into it
@@ -487,18 +521,48 @@ unsigned hakios_metal_kernel_execution_width(hakios_metal_kernel* k) { return k-
 unsigned hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel* k) { return k->kernel->threadgroupBytes; }
 
 hakios_metal_buffer* hakios_metal_buffer_new(hakios_metal_device* d, uint64_t length) {
-    std::string why;
-    auto b = newBuffer(*d->gpu, length ? length : 1, &why);
-    if (b == nullptr) {
-        failed(why);
-        return nullptr;
+    const uint64_t req = length ? length : 1;
+    std::shared_ptr<Buffer> b;
+    if (req <= UserBoPool::kMaxEntry && d->boPool != nullptr) {
+        const uint64_t cap = UserBoPool::sizeClass(req);
+        b = d->boPool->take(cap);
+        if (b != nullptr) {
+            b->setLength(req);
+            b->setGpuOnly(false);
+            b->setDiscarded(false);
+            std::memset(b->contents(), 0, size_t(req));
+            hakios::metal::gBuffersReused++;
+        } else {
+            std::string why;
+            b = newBuffer(*d->gpu, cap, &why);
+            if (b == nullptr) {
+                failed(why);
+                return nullptr;
+            }
+            b->setLength(req);
+        }
+    } else {
+        std::string why;
+        b = newBuffer(*d->gpu, req, &why);
+        if (b == nullptr) {
+            failed(why);
+            return nullptr;
+        }
     }
     auto* r = new hakios_metal_buffer;
     r->buffer = std::move(b);
+    r->boPool = d->boPool;
     return r;
 }
 
-void hakios_metal_buffer_free(hakios_metal_buffer* b) { delete b; }
+void hakios_metal_buffer_free(hakios_metal_buffer* b) {
+    if (b != nullptr && b->buffer != nullptr && b->buffer.use_count() == 1) {
+        if (auto pool = b->boPool.lock()) {
+            pool->give(std::move(b->buffer));
+        }
+    }
+    delete b;
+}
 void* hakios_metal_buffer_contents(hakios_metal_buffer* b) { return b->buffer->contents(); }
 uint64_t hakios_metal_buffer_length(hakios_metal_buffer* b) { return b->buffer->length(); }
 uint64_t hakios_metal_buffer_gpu_address(hakios_metal_buffer* b) { return b->buffer->gpuAddress(); }
@@ -1760,17 +1824,20 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
     // alone has them whether it is drawn or refused
     std::shared_ptr<Buffer> indirect = std::move(cb->indirect);
     cb->indirect = nullptr;
-    // the two [[buffer(n)]] tables by Metal's index (setVertexBuffer / setFragmentBuffer); render::encode reads what each
-    // stage's pushed ranges name and refuses a range with nothing bound by name
-    auto table = [](hakios_metal_buffer* const* buffers, const uint64_t* offsets, unsigned count) {
-        Bindings b;
+    // Reuse thread-local Bindings vectors to eliminate 6 heap allocations per draw call.
+    static thread_local Bindings vsb, fsb;
+    auto fillBuffers = [](Bindings& b, hakios_metal_buffer* const* buffers, const uint64_t* offsets, unsigned count) {
+        b.buffers.clear();
+        b.textures.clear();
+        b.samplers.clear();
+        b.nullMask = 0;
+        b.privateMemory = PrivateMemory{};
         b.buffers.resize(count);
         for (unsigned i = 0; i < count; i++) {
             if (buffers != nullptr && buffers[i] != nullptr) b.buffers[i] = Binding{buffers[i]->buffer.get(), offsets != nullptr ? offsets[i] : 0};
         }
-        return b;
     };
-    Bindings vsb = table(vsBuffers, vsOffsets, vsCount);
+    fillBuffers(vsb, vsBuffers, vsOffsets, vsCount);
     // the vertex stage's textures and samplers, as hakios_metal_cb_set_vertex_textures left them, and its own constexpr
     // samplers past them, as the fragment stage's below
     for (const auto& t : cb->vsTextures) vsb.textures.push_back(t.get());
@@ -1779,7 +1846,7 @@ int drawCommon(hakios_metal_cb* cb, hakios_metal_program* p, const struct hakios
         if (vsb.samplers.size() <= index) vsb.samplers.resize(index + 1, nullptr);
         vsb.samplers[index] = &sampler;
     }
-    Bindings fsb = table(fsBuffers, fsOffsets, fsCount);
+    fillBuffers(fsb, fsBuffers, fsOffsets, fsCount);
     // the fragment stage's [[texture(n)]] and [[sampler(n)]] by Metal's index (setFragmentTexture / setFragmentSamplerState)
     fsb.textures.resize(fsTextureCount, nullptr);
     for (unsigned i = 0; i < fsTextureCount; i++) {

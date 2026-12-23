@@ -1486,24 +1486,26 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     BlendWords blends[kMaxColorOutputs] = {};
     uint32_t blendMask = 0;
-    for (uint32_t i = 0; i < numRt; i++) {
-        if (fs.colorRegid[i] == kRegidNone) continue;   // RB_MRT_CONTROL 0: no components written, no blend
-        const ColorBlend& cb = i == 0 ? program.blend : program.moreBlend[i - 1];
-        if (cb.enabled && !dual) {
-            // a second source colour asked of a stage that writes none: nothing for the factor to read
-            const uint32_t factors[4] = {cb.srcRgb, cb.dstRgb, cb.srcAlpha, cb.dstAlpha};
-            static const char* const kWhich[4] = {"source RGB", "destination RGB", "source alpha", "destination alpha"};
-            for (int f = 0; f < 4; f++) {
-                if (factors[f] >= 15 && factors[f] <= 18) {
-                    return refuse(why, std::string("the ") + kWhich[f] + " blend factor " + n(factors[f]) + " reads a second source colour, and " +
-                                           stageName(fs) + " writes none ([[color(0), index(1)]])");
+    if (o.blendZsa) {
+        for (uint32_t i = 0; i < numRt; i++) {
+            if (fs.colorRegid[i] == kRegidNone) continue;   // RB_MRT_CONTROL 0: no components written, no blend
+            const ColorBlend& cb = i == 0 ? program.blend : program.moreBlend[i - 1];
+            if (cb.enabled && !dual) {
+                // a second source colour asked of a stage that writes none: nothing for the factor to read
+                const uint32_t factors[4] = {cb.srcRgb, cb.dstRgb, cb.srcAlpha, cb.dstAlpha};
+                static const char* const kWhich[4] = {"source RGB", "destination RGB", "source alpha", "destination alpha"};
+                for (int f = 0; f < 4; f++) {
+                    if (factors[f] >= 15 && factors[f] <= 18) {
+                        return refuse(why, std::string("the ") + kWhich[f] + " blend factor " + n(factors[f]) + " reads a second source colour, and " +
+                                               stageName(fs) + " writes none ([[color(0), index(1)]])");
+                    }
                 }
             }
+            if (!blendWords(cb, attachmentOf(pass, i).texture->info(), &blends[i], why)) {
+                return i == 0 ? false : refuse(why, "colour attachment " + n(i) + ": " + *why);
+            }
+            if (blends[i].enabled) blendMask |= 1u << i;
         }
-        if (!blendWords(cb, attachmentOf(pass, i).texture->info(), &blends[i], why)) {
-            return i == 0 ? false : refuse(why, "colour attachment " + n(i) + ": " + *why);
-        }
-        if (blends[i].enabled) blendMask |= 1u << i;
     }
     StageTextures vsTex, fsTex;
     if (!stageTextures(vs, vsBindings, pass, &vsTex, why, gmem) || !stageTextures(fs, fsBindings, pass, &fsTex, why, gmem)) {
@@ -1982,14 +1984,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
               vfdControl1(vs.vertexIdRegid, vs.instanceIdRegid, kRegidNone, kRegidNone), vfdControl2None(), vfdControl3None(), vfdControl4None(),
               vfdControl5None(), 0});
         if (fetch.count != 0) {
-            std::vector<uint32_t> dec, dst;
+            uint32_t dec[2 * kMaxVertexAttributes], dst[kMaxVertexAttributes];
             for (uint32_t loc = 0; loc < fetch.count; loc++) {
-                dec.push_back(fetch.decode[loc]);
-                dec.push_back(fetch.stepRate[loc]);
-                dst.push_back(fetch.dest[loc]);
+                dec[2 * loc] = fetch.decode[loc];
+                dec[2 * loc + 1] = fetch.stepRate[loc];
+                dst[loc] = fetch.dest[loc];
             }
-            stream.registers(REG_A6XX_VFD_DECODE_INSTR, dec.data(), uint32_t(dec.size()));
-            stream.registers(REG_A6XX_VFD_DEST_CNTL_INSTR, dst.data(), uint32_t(dst.size()));
+            stream.registers(REG_A6XX_VFD_DECODE_INSTR, dec, 2 * fetch.count);
+            stream.registers(REG_A6XX_VFD_DEST_CNTL_INSTR, dst, fetch.count);
             for (uint32_t bi = 0; bi < kMaxVertexBuffers; bi++) {
                 if (!fetch.used[bi]) continue;
                 regs(stream, regVfdFetchBase(bi), {uint32_t(fetch.base[bi]), uint32_t(fetch.base[bi] >> 32), fetch.size[bi], fetch.stride[bi]});
@@ -4023,6 +4025,26 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
             program.vs.k.numSsbos == 0 && program.fs.k.numSsbos == 0 &&
             program.vs.k.numIbos == 0 && program.fs.k.numIbos == 0) {
             sysmemStaticsCached = true;
+            const bool curIndexed = d.indexBuffer != nullptr;
+            const bool curOrderedSysmem = program.fs.fbRead != 0 && encodeOptions.fbReadOrderedSysmem && !gmem;
+            if (!gmem && open_->lastRastValid &&
+                open_->lastCullMode == d.cullMode && open_->lastWinding == d.winding &&
+                open_->lastIndexed == curIndexed && open_->lastOrderedSysmem == curOrderedSysmem) {
+                encodeOptions.rast = false;
+            }
+            if (!gmem && open_->lastVpScissorValid &&
+                std::memcmp(&open_->lastViewport, &d.viewport, sizeof d.viewport) == 0 &&
+                std::memcmp(&open_->lastScissor, &d.scissor, sizeof d.scissor) == 0) {
+                encodeOptions.viewportScissor = false;
+            }
+            const bool curLrzEn = lrzActive && lrzRes.enabled;
+            if (!gmem && open_->lastBlendZsaValid &&
+                std::memcmp(open_->lastBlendColor, d.blendColor, sizeof d.blendColor) == 0 &&
+                std::memcmp(&open_->lastDepth, &d.depth, sizeof d.depth) == 0 &&
+                std::memcmp(&open_->lastStencil, &d.stencil, sizeof d.stencil) == 0 &&
+                open_->lastLrzEnabled == curLrzEn) {
+                encodeOptions.blendZsa = false;
+            }
         }
     }
     if (gmemOff_ & kGmemFetchBarrier) encodeOptions.fbReadOrdered = false;
@@ -4229,7 +4251,24 @@ bool CommandBuffer::draw015(const Program& program,const RenderPass& pass,const 
     } else if (options.dedupRegs && open_->options.dedupRegs) {
         bool forgot = appendDeduped(into, body, open_->gmem ? open_->bodyRegs : open_->regs, sysmemStaticsCached);
         if (open_->dual) forgot = appendDeduped(open_->sysStream, bodySys, open_->regs) || forgot;
-        if (forgot) staticKey.clear();
+        if (forgot) {
+            staticKey.clear();
+            open_->lastRastValid = open_->lastVpScissorValid = open_->lastBlendZsaValid = false;
+        } else if (!open_->gmem) {
+            open_->lastRastValid = true;
+            open_->lastCullMode = d.cullMode;
+            open_->lastWinding = d.winding;
+            open_->lastIndexed = d.indexBuffer != nullptr;
+            open_->lastOrderedSysmem = program.fs.fbRead != 0 && encodeOptions.fbReadOrderedSysmem;
+            open_->lastVpScissorValid = true;
+            open_->lastViewport = d.viewport;
+            open_->lastScissor = d.scissor;
+            open_->lastBlendZsaValid = true;
+            std::memcpy(open_->lastBlendColor, d.blendColor, sizeof d.blendColor);
+            open_->lastDepth = d.depth;
+            open_->lastStencil = d.stencil;
+            open_->lastLrzEnabled = lrzActive && lrzRes.enabled;
+        }
         std::swap(open_->staticKey, staticKey);
         keySpare = std::move(staticKey);
     } else {

@@ -710,6 +710,24 @@ static int run_bench(const char *dylib_path, int frames, int use_binning) {
         print_stats("pipelined_3x_120hz", wall, gpu, nPacing, cpu_sum / nPacing);
     }
 
+    // 6. Transient MTLBuffer allocation churn (128 x 64 KB alloc+zero+free per frame)
+    {
+        for (int f = -4; f < frames; f++) {
+            double f0 = now_ms();
+            for (int i = 0; i < 128; i++) {
+                hakios_metal_buffer *tb = api.buffer_new(dev, 64 * 1024);
+                if (tb) {
+                    volatile uint8_t *p = (volatile uint8_t *)api.buffer_contents(tb);
+                    if (p) p[0] = (uint8_t)i;
+                    api.buffer_free(tb);
+                }
+            }
+            double dt = now_ms() - f0;
+            if (f >= 0) { wall[f] = dt; gpu[f] = 0.0; }
+        }
+        print_stats("buffer_churn_128x64k", wall, gpu, frames, 0.0);
+    }
+
     free(wall);
     free(gpu);
     api.buffer_free(vbBlend);

@@ -40,6 +40,8 @@ class Buffer {
 public:
     Buffer(std::unique_ptr<Bo> bo, uint64_t length) : bo_(std::move(bo)), length_(length) {}
     uint64_t length() const { return length_; }
+    uint64_t capacity() const { return bo_->size(); }
+    void setLength(uint64_t n) { length_ = n; }
     void* contents() const { return bo_->cpu(); }
     uint64_t gpuAddress() const { return bo_->gpuAddress(); }
     const Bo& bo() const { return *bo_; }
@@ -418,6 +420,19 @@ private:
         bool lastFetched = false;   // the last draw read its attachments (render::encodeInPass's AFTER_FETCH for the next)
         render::LrzPassState lrz{}; // Adreno 640 LRZ pass tracking (active on cleared depth passes)
         bool lrzActive = false;     // true when this pass initialized an LRZ buffer (even if invalidated mid-pass)
+        // Sysmem dynamic-state shadow: skip re-emitting rast/viewport/scissor/blendZsa registers and
+        // RegShadow probes when consecutive draws share the exact same dynamic state.
+        bool lastRastValid = false;
+        uint32_t lastCullMode = 0, lastWinding = 0;
+        bool lastIndexed = false, lastOrderedSysmem = false;
+        bool lastVpScissorValid = false;
+        Viewport lastViewport{};
+        Scissor lastScissor{};
+        bool lastBlendZsaValid = false;
+        float lastBlendColor[4] = {};
+        DepthState lastDepth{};
+        StencilState lastStencil{};
+        bool lastLrzEnabled = false;
     };
     void closePass();
     // a draw's words onto a pass in tiles with its state in draw-state groups (render.cpp; OpenPass::DrawGroup)
